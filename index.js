@@ -275,13 +275,20 @@ async function handleAprovacaoPreco(sock, texto) {
 
 async function handleIncomingMessage(sock, msg) {
   const remoteJid = msg.key.remoteJid || '';
-  if (msg.key.fromMe) return;
+  const isSelfChat = ehJidDoAugusto(remoteJid);
 
-  // Mensagem direta do Augusto (fora de grupo) = possivel aprovacao de preco
-  if (ehJidDoAugusto(remoteJid)) {
+  // No chat "mensagens para voce mesmo", TODA mensagem chega marcada como
+  // fromMe:true pro Baileys - inclusive as que o Augusto manda do celular
+  // dele - porque os dois lados da conversa sao a mesma conta. Por isso o
+  // filtro de fromMe so pode ser aplicado fora desse chat (ex: pra nao reagir
+  // ao proprio eco do bot nos grupos).
+  if (msg.key.fromMe && !isSelfChat) return;
+
+  // Mensagem no chat de self-notes = possivel aprovacao de preco
+  if (isSelfChat) {
     const texto = extractText(msg);
-    const tratado = await handleAprovacaoPreco(sock, texto);
-    if (tratado) return;
+    await handleAprovacaoPreco(sock, texto);
+    return;
   }
 
   if (!remoteJid.endsWith('@g.us')) return;
