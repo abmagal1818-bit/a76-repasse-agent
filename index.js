@@ -28,16 +28,26 @@ const TARGET_GROUP_IDS = (process.env.TARGET_GROUP_IDS || '')
 // Numero do Augusto para notificacoes de aprovacao de preco.
 // Formato esperado da env var: apenas digitos com DDI+DDD, ex: 5551993716729
 const AUGUSTO_PHONE = (process.env.AUGUSTO_PHONE || '').replace(/[^0-9]/g, '');
-const AUGUSTO_JID = AUGUSTO_PHONE ? `${AUGUSTO_PHONE}@s.whatsapp.net` : null;
+const AUGUSTO_PHONE_JID = AUGUSTO_PHONE ? `${AUGUSTO_PHONE}@s.whatsapp.net` : null;
 const NOTIFY_SECRET = process.env.NOTIFY_SECRET || '';
+
+// O WhatsApp migrou contas para um identificador "LID" (linked id) separado do
+// numero de telefone. Em contas ja migradas (como a nossa - confirmado no
+// creds.json salvo: tem tanto "id" quanto "lid"), mandar mensagem pra si mesmo
+// (self-chat) usando o JID antigo baseado em telefone nao aparece em lugar
+// nenhum - precisa usar o JID @lid.
+// selfTargetJid comeca com o JID de telefone (fallback) e, assim que o socket
+// conectar, e atualizado para o @lid real da conta, se existir.
+let selfTargetJid = AUGUSTO_PHONE_JID;
+let selfLidBare = null; // numero puro do lid, ex: "214688268865651", sem sufixo de device
+
+if (!AUGUSTO_PHONE_JID) {
+  console.warn('[Aprovacao] AUGUSTO_PHONE nao configurado - notificacoes de preco ficarao desativadas.');
+}
 
 if (!SUPABASE_URL || !SUPABASE_KEY) {
   console.error('Faltam SUPABASE_URL / SUPABASE_SERVICE_KEY nas env vars.');
   process.exit(1);
-}
-
-if (!AUGUSTO_JID) {
-  console.warn('[Aprovacao] AUGUSTO_PHONE nao configurado - notificacoes de preco ficarao desativadas.');
 }
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
@@ -91,6 +101,38 @@ async function uploadAuthStateToSupabase() {
   }
 }
 
+// Atualiza selfTargetJid/selfLidBare a partir das creds reais do socket conectado.
+// Chamado sempre que a conexao abre, porque e o unico jeito confiavel de saber
+// se essa conta tem um @lid (contas migradas tem; algumas ainda nao tem).
+function atualizarSelfJidDasCreds(sock) {
+  try {
+    const me = sock?.authState?.creds?.me;
+    if (me?.lid) {
+      selfLidBare = String(me.lid).split(':')[0].split('@')[0];
+      const novoJid = `${selfLidBare}@lid`;
+      if (novoJid !== selfTargetJid) {
+        console.log(`[Auth] Conta tem @lid migrado. Usando ${novoJid} para self-chat (antes: ${selfTargetJid}).`);
+      }
+      selfTargetJid = novoJid;
+    } else if (AUGUSTO_PHONE_JID) {
+      selfTargetJid = AUGUSTO_PHONE_JID;
+    }
+  } catch (e) {
+    console.error('[Auth] Erro ao ler lid das creds:', e.message);
+  }
+}
+
+// Compara um remoteJid recebido contra qualquer forma conhecida do "self"
+// (telefone ou lid, com ou sem sufixo de device), pra identificar respostas
+// do Augusto no chat de self-notes independente de qual JID o WhatsApp reportar.
+function ehJidDoAugusto(jid) {
+  if (!jid) return false;
+  const bare = jid.split(':')[0];
+  if (AUGUSTO_PHONE_JID && bare === AUGUSTO_PHONE_JID.split('@')[0] + '@s.whatsapp.net') return true;
+  if (selfLidBare && bare === `${selfLidBare}@lid`) return true;
+  return false;
+}
+
 async function startSock() {
   await downloadAuthStateFromSupabase();
 
@@ -126,6 +168,7 @@ sock.ev.on('connection.update', async (update) => {
              latestQr = null;
              connectionStatus = 'conectado';
              console.log('[WhatsApp] Conectado!');
+             atualizarSelfJidDasCreds(sock);
              await refreshGroupList(sock);
            }
 
@@ -205,11 +248,11 @@ async function handleAprovacaoPreco(sock, texto) {
     return true;
   }
   if (!veiculo) {
-    await sock.sendMessage(AUGUSTO_JID, { text: `Nao encontrei nenhum carro com o codigo ${parsed.codigo}.` });
+    await sock.sendMessage(selfTargetJid, { text: `Nao encontrei nenhum carro com o codigo ${parsed.codigo}.` });
     return true;
   }
   if (veiculo.status !== 'preparacao') {
-    await sock.sendMessage(AUGUSTO_JID, { text: `${parsed.codigo} ja esta com status "${veiculo.status}", nao precisa aprovar de novo.` });
+    await sock.sendMessage(selfTargetJid, { text: `${parsed.codigo} ja esta com status "${veiculo.status}", nao precisa aprovar de novo.` });
     return true;
   }
 
@@ -220,11 +263,11 @@ async function handleAprovacaoPreco(sock, texto) {
 
   if (updateErr) {
     console.error('[Aprovacao] Erro ao atualizar veiculo:', updateErr.message);
-    await sock.sendMessage(AUGUSTO_JID, { text: `Deu erro ao aprovar ${parsed.codigo}. Tenta de novo em alguns minutos.` });
+    await sock.sendMessage(selfTargetJid, { text: `Deu erro ao aprovar ${parsed.codigo}. Tenta de novo em alguns minutos.` });
     return true;
   }
 
-  await sock.sendMessage(AUGUSTO_JID, {
+  await sock.sendMessage(selfTargetJid, {
     text: `✅ ${parsed.codigo} (${veiculo.marca} ${veiculo.modelo}) aprovado com valor R$ ${parsed.valor.toLocaleString('pt-BR')}. Vou publicar no site e no Instagram/Facebook em instantes.`,
   });
   return true;
@@ -235,7 +278,7 @@ async function handleIncomingMessage(sock, msg) {
   if (msg.key.fromMe) return;
 
   // Mensagem direta do Augusto (fora de grupo) = possivel aprovacao de preco
-  if (AUGUSTO_JID && remoteJid === AUGUSTO_JID) {
+  if (ehJidDoAugusto(remoteJid)) {
     const texto = extractText(msg);
     const tratado = await handleAprovacaoPreco(sock, texto);
     if (tratado) return;
@@ -334,13 +377,24 @@ app.get('/grupos', (req, res) => {
   res.json({ status: connectionStatus, grupos: knownGroups });
 });
 
+// Diagnostico: mostra qual JID esta sendo usado pra mandar as notificacoes de
+// self-chat pro Augusto, e se a conta tem um @lid migrado.
+app.get('/self-jid', (req, res) => {
+  res.json({
+    status: connectionStatus,
+    selfTargetJid,
+    selfLidBare,
+    augustoPhoneJid: AUGUSTO_PHONE_JID,
+  });
+});
+
 // Chamado pelo n8n para pedir a aprovacao de preco de um carro em rascunho.
 // Protegido por um segredo simples via header x-notify-secret (defina NOTIFY_SECRET nas env vars).
 app.post('/notify-approval', async (req, res) => {
   if (NOTIFY_SECRET && req.header('x-notify-secret') !== NOTIFY_SECRET) {
     return res.status(401).json({ error: 'nao autorizado' });
   }
-  if (!AUGUSTO_JID) {
+  if (!selfTargetJid) {
     return res.status(500).json({ error: 'AUGUSTO_PHONE nao configurado' });
   }
   if (connectionStatus !== 'conectado' || !sockRef) {
@@ -366,8 +420,8 @@ app.post('/notify-approval', async (req, res) => {
   ].filter(Boolean);
 
   try {
-    await sockRef.sendMessage(AUGUSTO_JID, { text: linhas.join('\n') });
-    return res.json({ ok: true });
+    await sockRef.sendMessage(selfTargetJid, { text: linhas.join('\n') });
+    return res.json({ ok: true, enviadoPara: selfTargetJid });
   } catch (e) {
     console.error('[Notificacao] Erro ao enviar:', e.message);
     return res.status(500).json({ error: 'falha ao enviar mensagem' });
