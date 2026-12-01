@@ -25,18 +25,30 @@ const TARGET_GROUP_IDS = (process.env.TARGET_GROUP_IDS || '')
 .map((s) => s.trim())
 .filter(Boolean);
 
+// Numero do Augusto para notificacoes de aprovacao de preco.
+// Formato esperado da env var: apenas digitos com DDI+DDD, ex: 5551993716729
+const AUGUSTO_PHONE = (process.env.AUGUSTO_PHONE || '').replace(/[^0-9]/g, '');
+const AUGUSTO_JID = AUGUSTO_PHONE ? `${AUGUSTO_PHONE}@s.whatsapp.net` : null;
+const NOTIFY_SECRET = process.env.NOTIFY_SECRET || '';
+
 if (!SUPABASE_URL || !SUPABASE_KEY) {
   console.error('Faltam SUPABASE_URL / SUPABASE_SERVICE_KEY nas env vars.');
   process.exit(1);
 }
 
+if (!AUGUSTO_JID) {
+  console.warn('[Aprovacao] AUGUSTO_PHONE nao configurado - notificacoes de preco ficarao desativadas.');
+}
+
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
 const app = express();
+app.use(express.json());
 
 let latestQr = null;
 let latestQrAt = 0;
 let connectionStatus = 'iniciando';
 let knownGroups = [];
+let sockRef = null;
 
 async function downloadAuthStateFromSupabase() {
   const { data, error } = await supabase
@@ -92,6 +104,8 @@ const sock = makeWASocket({
   printQRInTerminal: false,
   browser: ['A76 Repasse Agent', 'Chrome', '1.0'],
 });
+
+sockRef = sock;
 
 sock.ev.on('creds.update', async () => {
   await saveCreds();
@@ -165,10 +179,69 @@ function extractText(msg) {
     );
 }
 
+// Espera algo como "A76-0003 249990" ou "a76-0003: 249.990,00"
+function parseAprovacao(texto) {
+  const match = (texto || '').trim().match(/^(A76-\d{4})\s*[:\-]?\s*([\d.,]+)/i);
+  if (!match) return null;
+  const codigo = match[1].toUpperCase();
+  const valorBruto = match[2].replace(/\./g, '').replace(',', '.');
+  const valor = parseFloat(valorBruto);
+  if (!valor || valor <= 0) return null;
+  return { codigo, valor };
+}
+
+async function handleAprovacaoPreco(sock, texto) {
+  const parsed = parseAprovacao(texto);
+  if (!parsed) return false;
+
+  const { data: veiculo, error: buscaErr } = await supabase
+  .from('veiculos')
+  .select('id, codigo, marca, modelo, status')
+  .eq('codigo', parsed.codigo)
+  .maybeSingle();
+
+  if (buscaErr) {
+    console.error('[Aprovacao] Erro ao buscar veiculo:', buscaErr.message);
+    return true;
+  }
+  if (!veiculo) {
+    await sock.sendMessage(AUGUSTO_JID, { text: `Nao encontrei nenhum carro com o codigo ${parsed.codigo}.` });
+    return true;
+  }
+  if (veiculo.status !== 'preparacao') {
+    await sock.sendMessage(AUGUSTO_JID, { text: `${parsed.codigo} ja esta com status "${veiculo.status}", nao precisa aprovar de novo.` });
+    return true;
+  }
+
+  const { error: updateErr } = await supabase
+  .from('veiculos')
+  .update({ preco: parsed.valor, status: 'aguardando_publicacao' })
+  .eq('id', veiculo.id);
+
+  if (updateErr) {
+    console.error('[Aprovacao] Erro ao atualizar veiculo:', updateErr.message);
+    await sock.sendMessage(AUGUSTO_JID, { text: `Deu erro ao aprovar ${parsed.codigo}. Tenta de novo em alguns minutos.` });
+    return true;
+  }
+
+  await sock.sendMessage(AUGUSTO_JID, {
+    text: `✅ ${parsed.codigo} (${veiculo.marca} ${veiculo.modelo}) aprovado com valor R$ ${parsed.valor.toLocaleString('pt-BR')}. Vou publicar no site e no Instagram/Facebook em instantes.`,
+  });
+  return true;
+}
+
 async function handleIncomingMessage(sock, msg) {
   const remoteJid = msg.key.remoteJid || '';
-  if (!remoteJid.endsWith('@g.us')) return;
   if (msg.key.fromMe) return;
+
+  // Mensagem direta do Augusto (fora de grupo) = possivel aprovacao de preco
+  if (AUGUSTO_JID && remoteJid === AUGUSTO_JID) {
+    const texto = extractText(msg);
+    const tratado = await handleAprovacaoPreco(sock, texto);
+    if (tratado) return;
+  }
+
+  if (!remoteJid.endsWith('@g.us')) return;
 
 if (TARGET_GROUP_IDS.length > 0 && !TARGET_GROUP_IDS.includes(remoteJid)) return;
 
@@ -259,6 +332,46 @@ app.get('/qr', async (req, res) => {
 
 app.get('/grupos', (req, res) => {
   res.json({ status: connectionStatus, grupos: knownGroups });
+});
+
+// Chamado pelo n8n para pedir a aprovacao de preco de um carro em rascunho.
+// Protegido por um segredo simples via header x-notify-secret (defina NOTIFY_SECRET nas env vars).
+app.post('/notify-approval', async (req, res) => {
+  if (NOTIFY_SECRET && req.header('x-notify-secret') !== NOTIFY_SECRET) {
+    return res.status(401).json({ error: 'nao autorizado' });
+  }
+  if (!AUGUSTO_JID) {
+    return res.status(500).json({ error: 'AUGUSTO_PHONE nao configurado' });
+  }
+  if (connectionStatus !== 'conectado' || !sockRef) {
+    return res.status(503).json({ error: 'whatsapp nao conectado' });
+  }
+  const { codigo, marca, modelo, ano, km, cambio, combustivel, fipe, preco_repasse, fotos_count } = req.body || {};
+  if (!codigo) {
+    return res.status(400).json({ error: 'codigo e obrigatorio' });
+  }
+
+  const linhas = [
+    `🚗 Novo repasse pronto pra revisar: ${codigo}`,
+    `${marca || ''} ${modelo || ''} ${ano || ''}`.trim(),
+    km != null ? `KM: ${Number(km).toLocaleString('pt-BR')}` : null,
+    cambio ? `Cambio: ${cambio}` : null,
+    combustivel ? `Combustivel: ${combustivel}` : null,
+    fipe != null ? `FIPE: R$ ${Number(fipe).toLocaleString('pt-BR')}` : 'FIPE: nao encontrada',
+    preco_repasse != null ? `Pedido no grupo: R$ ${Number(preco_repasse).toLocaleString('pt-BR')}` : null,
+    fotos_count != null ? `Fotos: ${fotos_count}` : null,
+    '',
+    `Pra aprovar, responda com: ${codigo} VALOR`,
+    `Ex: ${codigo} 139990`,
+  ].filter(Boolean);
+
+  try {
+    await sockRef.sendMessage(AUGUSTO_JID, { text: linhas.join('\n') });
+    return res.json({ ok: true });
+  } catch (e) {
+    console.error('[Notificacao] Erro ao enviar:', e.message);
+    return res.status(500).json({ error: 'falha ao enviar mensagem' });
+  }
 });
 
 app.listen(PORT, () => console.log(`Servidor na porta ${PORT}`));
