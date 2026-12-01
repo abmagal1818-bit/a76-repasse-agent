@@ -428,6 +428,31 @@ app.post('/notify-approval', async (req, res) => {
   }
 });
 
+// Endpoint generico pra avisar o Augusto de qualquer coisa (ex: "postado no Instagram").
+// Protegido pelo mesmo segredo do /notify-approval.
+app.post('/notify-generic', async (req, res) => {
+  if (NOTIFY_SECRET && req.header('x-notify-secret') !== NOTIFY_SECRET) {
+    return res.status(401).json({ error: 'nao autorizado' });
+  }
+  if (!selfTargetJid) {
+    return res.status(500).json({ error: 'AUGUSTO_PHONE nao configurado' });
+  }
+  if (connectionStatus !== 'conectado' || !sockRef) {
+    return res.status(503).json({ error: 'whatsapp nao conectado' });
+  }
+  const { texto } = req.body || {};
+  if (!texto) {
+    return res.status(400).json({ error: 'texto e obrigatorio' });
+  }
+  try {
+    await sockRef.sendMessage(selfTargetJid, { text: texto });
+    return res.json({ ok: true, enviadoPara: selfTargetJid });
+  } catch (e) {
+    console.error('[Notificacao Generica] Erro ao enviar:', e.message);
+    return res.status(500).json({ error: 'falha ao enviar mensagem' });
+  }
+});
+
 app.listen(PORT, () => console.log(`Servidor na porta ${PORT}`));
 
 startSock().catch((e) => {
