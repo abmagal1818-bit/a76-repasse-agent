@@ -51,10 +51,12 @@ let connectionStatus = 'iniciando';
 let knownGroups = [];
 let sockRef = null;
 
-const DECRYPT_FAIL_WINDOW_MS = 60 * 1000;
-const DECRYPT_FAIL_THRESHOLD = 5;
+const CONNECT_GRACE_MS = 3 * 60 * 1000;
+const DECRYPT_FAIL_WINDOW_MS = 2 * 60 * 1000;
+const DECRYPT_FAIL_THRESHOLD = 15;
 let decryptFailTimestamps = [];
 let autoRecuperacaoEmAndamento = false;
+let lastConnectAt = 0;
 
 const PADROES_SESSAO_CORROMPIDA = [
     'Failed to decrypt message',
@@ -69,12 +71,15 @@ function pareceErroDeSessaoCorrompida(texto) {
 }
 
 function registrarFalhaDecrypt() {
+    if (!lastConnectAt || Date.now() - lastConnectAt < CONNECT_GRACE_MS) {
+          return;
+    }
     const agora = Date.now();
     decryptFailTimestamps.push(agora);
     decryptFailTimestamps = decryptFailTimestamps.filter((t) => agora - t < DECRYPT_FAIL_WINDOW_MS);
     if (decryptFailTimestamps.length >= DECRYPT_FAIL_THRESHOLD && !autoRecuperacaoEmAndamento) {
           autoRecuperacaoEmAndamento = true;
-          originalConsoleError(`[AutoRecovery] ${decryptFailTimestamps.length} falhas de descriptografia em menos de ${DECRYPT_FAIL_WINDOW_MS / 1000}s - sessao provavelmente corrompida. Limpando e reiniciando.`);
+          originalConsoleError(`[AutoRecovery] ${decryptFailTimestamps.length} falhas de descriptografia em menos de ${DECRYPT_FAIL_WINDOW_MS / 1000}s (fora da carencia pos-conexao) - sessao provavelmente corrompida. Limpando e reiniciando.`);
           recuperarSessaoCorrompida().catch((e) => originalConsoleError('[AutoRecovery] Erro ao recuperar:', e.message));
     }
 }
@@ -233,33 +238,36 @@ sock.ev.on('creds.update', async () => {
 sock.ev.on('connection.update', async (update) => {
     const { connection, lastDisconnect, qr } = update;
 
-                      if (qr) {
-                                     latestQr = qr;
-                                     latestQrAt = Date.now();
-                                     connectionStatus = 'aguardando_qr';
-                                     console.log('[WhatsApp] Novo QR code gerado. Acesse /qr para escanear.');
-                      }
+             if (qr) {
+                   latestQr = qr;
+                   latestQrAt = Date.now();
+                   connectionStatus = 'aguardando_qr';
+                   console.log('[WhatsApp] Novo QR code gerado. Acesse /qr para escanear.');
+             }
 
-                      if (connection === 'open') {
-                                     latestQr = null;
-                                     connectionStatus = 'conectado';
-                                     console.log('[WhatsApp] Conectado!');
-                                     atualizarSelfJidDasCreds(sock);
-                                     await refreshGroupList(sock);
-                                     await avisarSeHouveAutoRecuperacao(sock);
-                      }
+             if (connection === 'open') {
+                   latestQr = null;
+                   connectionStatus = 'conectado';
+                   lastConnectAt = Date.now();
+                   decryptFailTimestamps = [];
+                   autoRecuperacaoEmAndamento = false;
+                   console.log('[WhatsApp] Conectado!');
+                   atualizarSelfJidDasCreds(sock);
+                   await refreshGroupList(sock);
+                   await avisarSeHouveAutoRecuperacao(sock);
+             }
 
-                      if (connection === 'close') {
-                                     connectionStatus = 'desconectado';
-                                     const statusCode = lastDisconnect?.error?.output?.statusCode;
-                                     const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-                                     console.log('[WhatsApp] Conexao fechada. Reconectar?', shouldReconnect, 'statusCode:', statusCode);
-                                     if (shouldReconnect) {
-                                                      setTimeout(() => startSock().catch((e) => console.error('[WhatsApp] Erro ao reconectar:', e)), 3000);
-                                     } else {
-                                                      console.log('[WhatsApp] Deslogado (loggedOut). Apague a sessao salva e escaneie o QR de novo.');
-                                     }
-                      }
+             if (connection === 'close') {
+                   connectionStatus = 'desconectado';
+                   const statusCode = lastDisconnect?.error?.output?.statusCode;
+                   const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+                   console.log('[WhatsApp] Conexao fechada. Reconectar?', shouldReconnect, 'statusCode:', statusCode);
+                   if (shouldReconnect) {
+                           setTimeout(() => startSock().catch((e) => console.error('[WhatsApp] Erro ao reconectar:', e)), 3000);
+                   } else {
+                           console.log('[WhatsApp] Deslogado (loggedOut). Apague a sessao salva e escaneie o QR de novo.');
+                   }
+             }
 });
 
 sock.ev.on('messages.upsert', async ({ messages, type }) => {
@@ -309,34 +317,33 @@ function parseAprovacao(texto) {
     return { codigo, valor };
 }
 
-
-                        async function handleAprovacaoPreco(sock, texto) {
-                            const parsed = parseAprovacao(texto);
-                            if (!parsed) return false;
+async function handleAprovacaoPreco(sock, texto) {
+    const parsed = parseAprovacao(texto);
+    if (!parsed) return false;
 
 const { data: veiculo, error: buscaErr } = await supabase
-                          .from('veiculos')
-                          .select('id, codigo, marca, modelo, status')
-                          .eq('codigo', parsed.codigo)
-                          .maybeSingle();
+  .from('veiculos')
+  .select('id, codigo, marca, modelo, status')
+  .eq('codigo', parsed.codigo)
+  .maybeSingle();
 
   if (buscaErr) {
         console.error('[Aprovacao] Erro ao buscar veiculo:', buscaErr.message);
         return true;
   }
-                            if (!veiculo) {
-                                  await sock.sendMessage(selfTargetJid, { text: `Nao encontrei nenhum carro com o codigo ${parsed.codigo}.` });
-                                  return true;
-                            }
-                            if (veiculo.status !== 'preparacao') {
-                                  await sock.sendMessage(selfTargetJid, { text: `${parsed.codigo} ja esta com status "${veiculo.status}", nao precisa aprovar de novo.` });
-                                  return true;
-                            }
+    if (!veiculo) {
+          await sock.sendMessage(selfTargetJid, { text: `Nao encontrei nenhum carro com o codigo ${parsed.codigo}.` });
+          return true;
+    }
+    if (veiculo.status !== 'preparacao') {
+          await sock.sendMessage(selfTargetJid, { text: `${parsed.codigo} ja esta com status "${veiculo.status}", nao precisa aprovar de novo.` });
+          return true;
+    }
 
 const { error: updateErr } = await supabase
-                          .from('veiculos')
-                          .update({ preco: parsed.valor, status: 'aguardando_publicacao' })
-                          .eq('id', veiculo.id);
+  .from('veiculos')
+  .update({ preco: parsed.valor, status: 'aguardando_publicacao' })
+  .eq('id', veiculo.id);
 
   if (updateErr) {
         console.error('[Aprovacao] Erro ao atualizar veiculo:', updateErr.message);
@@ -347,8 +354,8 @@ const { error: updateErr } = await supabase
   await sock.sendMessage(selfTargetJid, {
         text: `✅ ${parsed.codigo} (${veiculo.marca} ${veiculo.modelo}) aprovado com valor R$ ${parsed.valor.toLocaleString('pt-BR')}. Vou publicar no site e no Instagram/Facebook em instantes.`,
   });
-                            return true;
-                        }
+    return true;
+}
 
 async function handleIncomingMessage(sock, msg) {
     const remoteJid = msg.key.remoteJid || '';
