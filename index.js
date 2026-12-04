@@ -42,6 +42,17 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
 }
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
+
+// Banco/schema onde o site e o pipeline de repasse realmente leem/gravam os veiculos
+// (projeto "Premium Automarcas", schema a76) - diferente do projeto/schema padrao acima,
+// que e so onde ficam as mensagens cruas dos grupos do WhatsApp (repasse_grupo_mensagens).
+// Antes essa funcao de aprovacao consultava o schema padrao (public) deste MESMO projeto,
+// que tem uma tabela veiculos antiga/parada (parou no A76-0130) - por isso toda aprovacao
+// de carro novo (A76-0131 em diante) dava "nao encontrei nenhum carro com esse codigo".
+const SUPABASE_URL_SITE = process.env.SUPABASE_URL_SITE || SUPABASE_URL;
+const SUPABASE_KEY_SITE = process.env.SUPABASE_KEY_SITE || SUPABASE_KEY;
+const supabaseSite = createClient(SUPABASE_URL_SITE, SUPABASE_KEY_SITE, { db: { schema: 'a76' } });
+
 const app = express();
 app.use(express.json());
 
@@ -321,7 +332,7 @@ async function handleAprovacaoPreco(sock, texto) {
     const parsed = parseAprovacao(texto);
     if (!parsed) return false;
 
-const { data: veiculo, error: buscaErr } = await supabase
+const { data: veiculo, error: buscaErr } = await supabaseSite
   .from('veiculos')
   .select('id, codigo, marca, modelo, status')
   .eq('codigo', parsed.codigo)
@@ -340,7 +351,7 @@ const { data: veiculo, error: buscaErr } = await supabase
           return true;
     }
 
-const { error: updateErr } = await supabase
+const { error: updateErr } = await supabaseSite
   .from('veiculos')
   .update({ preco: parsed.valor, status: 'aguardando_publicacao' })
   .eq('id', veiculo.id);
