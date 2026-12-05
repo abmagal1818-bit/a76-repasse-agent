@@ -29,6 +29,14 @@ const AUGUSTO_PHONE = (process.env.AUGUSTO_PHONE || '').replace(/[^0-9]/g, '');
 const AUGUSTO_PHONE_JID = AUGUSTO_PHONE ? `${AUGUSTO_PHONE}@s.whatsapp.net` : null;
 const NOTIFY_SECRET = process.env.NOTIFY_SECRET || '';
 
+// Webhook do n8n (self-host) que dispara imediatamente a publicacao de carros
+// aprovados no site/Instagram/Facebook, em vez de esperar o ciclo agendado de 30 min
+// do workflow "A76 Repasse - Publicar Aprovados". Pode ser sobrescrito por env var;
+// se a chamada falhar por qualquer motivo, o ciclo de 30 min continua existindo como
+// rede de seguranca (nao removido do n8n).
+const N8N_PUBLICAR_WEBHOOK_URL = process.env.N8N_PUBLICAR_WEBHOOK_URL
+  || 'https://a76-n8n-selfhost.onrender.com/webhook/a76-publicar-aprovados-instant';
+
 let selfTargetJid = AUGUSTO_PHONE_JID;
 let selfLidBare = null;
 
@@ -225,6 +233,13 @@ function ehJidDoAugusto(jid) {
     return false;
 }
 
+function dispararPublicacaoInstantanea(codigo) {
+    if (!N8N_PUBLICAR_WEBHOOK_URL) return;
+    fetch(N8N_PUBLICAR_WEBHOOK_URL, { method: 'POST' })
+    .then(() => console.log(`[Publicacao] Webhook instantaneo disparado para ${codigo}.`))
+    .catch((e) => console.error(`[Publicacao] Falha ao disparar webhook instantaneo para ${codigo} (vai cair no ciclo de 30 min mesmo assim):`, e.message));
+}
+
 async function startSock() {
     await downloadAuthStateFromSupabase();
 
@@ -361,6 +376,8 @@ const { error: updateErr } = await supabaseSite
         await sock.sendMessage(selfTargetJid, { text: `Deu erro ao aprovar ${parsed.codigo}. Tenta de novo em alguns minutos.` });
         return true;
   }
+
+  dispararPublicacaoInstantanea(parsed.codigo);
 
   await sock.sendMessage(selfTargetJid, {
         text: `✅ ${parsed.codigo} (${veiculo.marca} ${veiculo.modelo}) aprovado com valor R$ ${parsed.valor.toLocaleString('pt-BR')}. Vou publicar no site e no Instagram/Facebook em instantes.`,
