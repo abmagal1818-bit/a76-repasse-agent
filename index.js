@@ -9,6 +9,7 @@ const {
     useMultiFileAuthState,
     DisconnectReason,
     fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion,
     downloadMediaMessage,
 } = require('@whiskeysockets/baileys');
 const fs = require('fs');
@@ -77,6 +78,24 @@ let decryptFailTimestamps = [];
 let autoRecuperacaoEmAndamento = false;
 let lastConnectAt = 0;
 
+// ---------- Reconexao progressiva (backoff) ----------
+// Antes: reconectava sempre com um delay fixo de 3s, o que gerava um loop martelando o
+// WhatsApp varias vezes por minuto quando a conexao era recusada repetidamente (por
+// exemplo pelo bug do fetchLatestBaileysVersion() descrito abaixo). Agora o delay cresce
+// a cada tentativa consecutiva sem sucesso (1.5s, 3s, 6s, 12s... ate um teto de 5min),
+// com uma variacao aleatoria pra nao bater sempre no mesmo instante. Zera assim que a
+// conexao abre de verdade (connection === 'open').
+const RECONNECT_BASE_MS = 1500;
+const RECONNECT_MAX_MS = 5 * 60 * 1000;
+let tentativasReconexaoSeguidas = 0;
+
+function calcularDelayReconexao() {
+    const expo = RECONNECT_BASE_MS * Math.pow(2, tentativasReconexaoSeguidas);
+    const comTeto = Math.min(expo, RECONNECT_MAX_MS);
+    const jitter = comTeto * (0.8 + Math.random() * 0.4); // +-20%
+    return Math.round(jitter);
+}
+
 const PADROES_SESSAO_CORROMPIDA = [
     'Failed to decrypt message',
     'MessageCounterError',
@@ -103,6 +122,10 @@ function registrarFalhaDecrypt() {
     }
 }
 
+// IMPORTANTE: esta funcao so e chamada pelo gatilho acima (muitas falhas de decrypt
+// seguidas, tipicas de sessao corrompida). Um 405/loop de versao de protocolo (ver
+// fetchLatestWaWebVersion abaixo) ou qualquer outro motivo de desconexao NAO passa por
+// aqui e NAO apaga credenciais - so a reconexao progressiva entra em acao nesses casos.
 async function recuperarSessaoCorrompida() {
     try {
           await supabase.from('bot_eventos').insert({
@@ -240,11 +263,44 @@ function dispararPublicacaoInstantanea(codigo) {
     .catch((e) => console.error(`[Publicacao] Falha ao disparar webhook instantaneo para ${codigo} (vai cair no ciclo de 30 min mesmo assim):`, e.message));
 }
 
+// ---------- Versao de protocolo usada para conectar ----------
+// Historico do bug (resolvido em 2026-12-06): fetchLatestBaileysVersion() busca um
+// arquivo JSON estatico no repositorio do Baileys no GitHub (nao pergunta ao WhatsApp).
+// Esse arquivo so e atualizado por um job semanal do proprio Baileys. Entre ~30/11 e
+// 01/12/2026 o WhatsApp passou a rejeitar a versao que estava nesse arquivo (ainda
+// rejeitada mesmo agora, dias depois - https://github.com/WhiskeySockets/Baileys/issues/2943),
+// e toda tentativa de conexao recebia "statusCode: 405" sem nem chegar a gerar QR code -
+// exatamente o sintoma que tivemos aqui. A correcao recomendada pelos mantenedores e usar
+// fetchLatestWaWebVersion(), que le a versao direto do service worker publico do proprio
+// web.whatsapp.com (sw.js) - a mesma versao que o WhatsApp Web oficial usa, sempre em dia.
+// Mantemos fetchLatestBaileysVersion() como fallback só se a busca acima falhar (rede fora,
+// por exemplo), para o processo nao travar sem tentar nada.
+async function resolverVersaoProtocolo() {
+    try {
+          const resultado = await fetchLatestWaWebVersion({});
+          if (resultado && resultado.version) {
+                  console.log(`[WhatsApp] Versao de protocolo (fetchLatestWaWebVersion): ${JSON.stringify(resultado.version)} isLatest=${resultado.isLatest}`);
+                  return resultado.version;
+          }
+          throw new Error('fetchLatestWaWebVersion nao retornou uma versao valida.');
+    } catch (e) {
+          console.error('[WhatsApp] Falha ao buscar versao via fetchLatestWaWebVersion, usando fallback fetchLatestBaileysVersion:', e.message);
+          try {
+                  const fallback = await fetchLatestBaileysVersion();
+                  console.log(`[WhatsApp] Versao de protocolo (fallback fetchLatestBaileysVersion): ${JSON.stringify(fallback.version)} isLatest=${fallback.isLatest}`);
+                  return fallback.version;
+          } catch (e2) {
+                  console.error('[WhatsApp] Falha tambem no fallback fetchLatestBaileysVersion:', e2.message);
+                  return undefined;
+          }
+    }
+}
+
 async function startSock() {
     await downloadAuthStateFromSupabase();
 
 const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-    const { version } = await fetchLatestBaileysVersion();
+    const version = await resolverVersaoProtocolo();
 
 const sock = makeWASocket({
     version,
@@ -277,6 +333,7 @@ sock.ev.on('connection.update', async (update) => {
                    lastConnectAt = Date.now();
                    decryptFailTimestamps = [];
                    autoRecuperacaoEmAndamento = false;
+                   tentativasReconexaoSeguidas = 0;
                    console.log('[WhatsApp] Conectado!');
                    atualizarSelfJidDasCreds(sock);
                    await refreshGroupList(sock);
@@ -286,10 +343,14 @@ sock.ev.on('connection.update', async (update) => {
              if (connection === 'close') {
                    connectionStatus = 'desconectado';
                    const statusCode = lastDisconnect?.error?.output?.statusCode;
+                   const motivoDetalhado = lastDisconnect?.error?.message || lastDisconnect?.error?.output?.payload?.message || '(sem detalhe)';
                    const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-                   console.log('[WhatsApp] Conexao fechada. Reconectar?', shouldReconnect, 'statusCode:', statusCode);
+                   console.log('[WhatsApp] Conexao fechada. Reconectar?', shouldReconnect, 'statusCode:', statusCode, '| motivo:', motivoDetalhado);
                    if (shouldReconnect) {
-                           setTimeout(() => startSock().catch((e) => console.error('[WhatsApp] Erro ao reconectar:', e)), 3000);
+                           tentativasReconexaoSeguidas += 1;
+                           const delay = calcularDelayReconexao();
+                           console.log(`[WhatsApp] Tentativa de reconexao #${tentativasReconexaoSeguidas} em ${Math.round(delay / 1000)}s.`);
+                           setTimeout(() => startSock().catch((e) => console.error('[WhatsApp] Erro ao reconectar:', e)), delay);
                    } else {
                            console.log('[WhatsApp] Deslogado (loggedOut). Apague a sessao salva e escaneie o QR de novo.');
                    }
@@ -449,7 +510,7 @@ app.get('/', (req, res) => {
 });
 
 app.get('/qr-status', (req, res) => {
-    res.json({ status: connectionStatus, hasQr: !!latestQr, qrAgeMs: latestQr ? Date.now() - latestQrAt : null });
+    res.json({ status: connectionStatus, hasQr: !!latestQr, qrAgeMs: latestQr ? Date.now() - latestQrAt : null, tentativasReconexaoSeguidas });
 });
 
 app.get('/qr', async (req, res) => {
