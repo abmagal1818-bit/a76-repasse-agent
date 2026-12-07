@@ -200,24 +200,30 @@ async function liberarLockDeSessao(motivo) {
 }
 
 process.on('SIGTERM', async () => {
-    console.log('[Processo] SIGTERM recebido (provavelmente o Render trocando para uma instancia nova durante um deploy) - liberando o lock de sessao imediatamente para acelerar a troca, em vez de deixar a instancia nova esperar o lease expirar.');
     encerrandoProcesso = true;
-    if (reconnectTimer) {
-          clearTimeout(reconnectTimer);
-          reconnectTimer = null;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    const anterior = sockRef;
+    sockRef = null;
+    try { anterior?.end(new Error('Encerramento controlado')); } catch (e) {
+        console.error('[WhatsApp] Falha ao encerrar socket:', e.message);
+        process.exit(1);
     }
-    await liberarLockDeSessao('SIGTERM');
+    // Nao liberar antecipadamente: o lease expira apos o processo sair.
+    // Isso evita sobreposicao durante o handover do Render.
     process.exit(0);
 });
 
 function agendarReconexao(delayMs) {
-    if (reconnectTimer) {
-          clearTimeout(reconnectTimer);
-          reconnectTimer = null;
-    }
+    if (encerrandoProcesso || !temosLockDeSessao) return;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(() => {
-          reconnectTimer = null;
-          startSock().catch((e) => console.error('[WhatsApp] Erro ao reconectar:', e));
+        reconnectTimer = null;
+        if (encerrandoProcesso || !temosLockDeSessao) return;
+        startSock().catch((e) => {
+            console.error('[WhatsApp] Erro ao reconectar:', e.message);
+            agendarReconexao(calcularDelayReconexao());
+        });
     }, delayMs);
 }
 
@@ -552,6 +558,7 @@ const sock = makeWASocket({
 sockRef = sock;
 
 sock.ev.on('creds.update', async () => {
+    if (sockRef !== sock || encerrandoProcesso || !temosLockDeSessao) return;
     try {
           await salvarCredenciaisSerializado(saveCreds);
     } catch (e) {
@@ -560,6 +567,7 @@ sock.ev.on('creds.update', async () => {
 });
 
 sock.ev.on('connection.update', async (update) => {
+    if (sockRef !== sock || encerrandoProcesso || !temosLockDeSessao) return;
     const { connection, lastDisconnect, qr } = update;
 
              if (qr) {
@@ -636,6 +644,7 @@ sock.ev.on('connection.update', async (update) => {
 });
 
 sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (sockRef !== sock || encerrandoProcesso || !temosLockDeSessao) return;
     if (type !== 'notify') {
           // Baileys as vezes entrega mensagens realmente novas com type !== 'notify'
           // (por exemplo 'append') logo apos uma reconexao/resync de sessao - se a
