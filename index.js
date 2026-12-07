@@ -454,7 +454,32 @@ sock.ev.on('connection.update', async (update) => {
                    const motivoDetalhado = lastDisconnect?.error?.message || lastDisconnect?.error?.output?.payload?.message || '(sem detalhe)';
                    const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
                    console.log('[WhatsApp] Conexao fechada. Reconectar?', shouldReconnect, 'statusCode:', statusCode, '| motivo:', motivoDetalhado);
-                   if (shouldReconnect) {
+
+                   // Adicionado 2026-12-07 (URGENTE - causa raiz real encontrada): statusCode 440
+                   // com motivo "Stream Errored (conflict)" significa que OUTRO socket (quase
+                   // sempre a instancia NOVA do proprio Render, durante um deploy) acabou de se
+                   // autenticar com as MESMAS credenciais e "expulsou" este. Confirmado nos logs:
+                   // durante toda janela de handover de um deploy (instancia antiga ainda viva +
+                   // instancia nova subindo), as duas ficavam se derrubando uma a outra a cada
+                   // poucos segundos - e e exatamente nessas janelas de disputa que os picos de
+                   // falha de decrypt (Bad MAC / No matching sessions) aconteciam, nao por acaso.
+                   // Antes, essa instancia tentava reconectar com o MESMO backoff curto (poucos
+                   // segundos) de qualquer outra desconexao, entao as duas instancias ficavam
+                   // brigando repetidamente pela mesma sessao ate o Render finalmente derrubar a
+                   // antiga (minutos depois). Agora: ao detectar especificamente esse motivo de
+                   // conflito, esta instancia espera bem mais (30-45s, bem mais que o tempo que o
+                   // Render leva pra finalizar o handover de deploy) antes de tentar de novo, em
+                   // vez de entrar na briga imediatamente - encurtando (idealmente eliminando) a
+                   // janela de disputa e, com isso, a causa mais provavel dos picos de decrypt
+                   // observados logo apos deploys e reconexoes.
+                   const ehConflitoDeOutraInstancia =
+                         statusCode === 440 || /conflict/i.test(motivoDetalhado);
+
+                   if (shouldReconnect && ehConflitoDeOutraInstancia) {
+                           const delayConflito = 30000 + Math.round(Math.random() * 15000);
+                           console.log(`[WhatsApp] Conflito de sessao (outra instancia conectou - provavelmente deploy em andamento). Esperando ${Math.round(delayConflito / 1000)}s antes de tentar reconectar, em vez de brigar imediatamente pela sessao.`);
+                           agendarReconexao(delayConflito);
+                   } else if (shouldReconnect) {
                            tentativasReconexaoSeguidas += 1;
                            const delay = calcularDelayReconexao();
                            console.log(`[WhatsApp] Tentativa de reconexao #${tentativasReconexaoSeguidas} em ${Math.round(delay / 1000)}s.`);
