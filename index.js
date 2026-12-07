@@ -155,38 +155,37 @@ function registrarFalhaDecrypt() {
     }
 }
 
-// IMPORTANTE: esta funcao so e chamada pelo gatilho acima (muitas falhas de decrypt
-// seguidas, tipicas de sessao corrompida). Um 405/loop de versao de protocolo (ver
-// fetchLatestWaWebVersion abaixo) ou qualquer outro motivo de desconexao NAO passa por
-// aqui e NAO apaga credenciais - so a reconexao progressiva entra em acao nesses casos.
+// IMPORTANTE - ATUALIZADO 2026-12-07 apos incidente real confirmado: esta funcao disparou
+// as 09:01:50 (BRT) hoje com "15 falhas de decrypt detectadas" bem no meio de uma sessao
+// que JA ESTAVA conectada e funcionando havia ~20 minutos, capturando mensagens reais dos
+// grupos de repasse normalmente. O gatilho (muitas falhas de decrypt em pouco tempo) se
+// mostrou um FALSO POSITIVO disparado por trafego legitimo e pesado (muitos grupos grandes
+// mandando fotos ao mesmo tempo logo apos o pareamento) - nao uma sessao corrompida de
+// verdade. A funcao entao apagou a linha de `whatsapp_auth_state` no Supabase E a pasta
+// local, e forcou `process.exit(1)` - o Render reiniciou o processo (confirmado no evento
+// server_failed as 09:01:52 BRT) e, sem credenciais salvas, o bot teve que pedir QR code
+// de novo, MESMO com o celular ainda mostrando o aparelho como vinculado (prova de que a
+// sessao em si nunca esteve realmente corrompida).
 //
-// Nota 2026-12-07: uma auditoria externa recomendou desabilitar esta exclusao automatica
-// por completo. Optei por NAO desabilitar sem confirmar com o Augusto primeiro, porque
-// essa funcao existe ha mais tempo pra resolver um problema real e distinto (sessao local
-// corrompida, detectada por uma sequencia de erros de decrypt) - ela so dispara depois de
-// 15 falhas em menos de 2 minutos, fora da carencia pos-conexao. Ver conversa com o Augusto
-// antes de remover.
+// Por isso: esta funcao agora SO REGISTRA o evento pra visibilidade (fica no bot_eventos
+// pro Augusto ver que houve um pico de falhas de decrypt), e NAO apaga mais nada nem forca
+// reinicio. Se um dia uma sessao realmente corrompida de verdade precisar ser limpa, isso
+// deve ser uma decisao manual (ver bot_eventos e decidir), nao mais automatica.
 async function recuperarSessaoCorrompida() {
+    const quantidade = decryptFailTimestamps.length;
+    originalConsoleError(`[AutoRecovery] ${quantidade} falhas de decrypt detectadas em menos de ${DECRYPT_FAIL_WINDOW_MS / 1000}s. NAO vou apagar credenciais nem reiniciar o processo automaticamente (mudanca de 2026-12-07, apos confirmar que esse gatilho pode ser falso positivo de trafego pesado legitimo). Registrando apenas para visibilidade - se a sessao realmente ficar com problema de verdade (mensagens nao decodificando por muito tempo), decida manualmente se vale limpar a sessao salva.`);
     try {
           await supabase.from('bot_eventos').insert({
-                  tipo: 'auto_recovery_sessao_corrompida',
-                  detalhe: `${decryptFailTimestamps.length} falhas de decrypt detectadas - sessao limpa e processo reiniciado automaticamente.`,
+                  tipo: 'pico_falhas_decrypt_sem_acao_automatica',
+                  detalhe: `${quantidade} falhas de decrypt detectadas em ${DECRYPT_FAIL_WINDOW_MS / 1000}s - nenhuma acao automatica tomada (credenciais preservadas).`,
           });
     } catch (e) {
           originalConsoleError('[AutoRecovery] Erro ao registrar evento:', e.message);
     }
-    try {
-          await supabase.from('whatsapp_auth_state').delete().eq('id', AUTH_STATE_ID);
-    } catch (e) {
-          originalConsoleError('[AutoRecovery] Erro ao limpar estado salvo no Supabase:', e.message);
-    }
-    try {
-          if (fs.existsSync(AUTH_DIR)) fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-    } catch (e) {
-          originalConsoleError('[AutoRecovery] Erro ao limpar pasta local:', e.message);
-    }
-    originalConsoleError('[AutoRecovery] Sessao limpa. Reiniciando processo para reconectar do zero.');
-    setTimeout(() => process.exit(1), 1000);
+    // Reseta a janela de contagem pra nao ficar re-disparando o mesmo aviso a cada nova
+    // falha enquanto o pico ainda estiver em andamento.
+    decryptFailTimestamps = [];
+    autoRecuperacaoEmAndamento = false;
 }
 
 const originalConsoleLog = console.log;
@@ -229,7 +228,13 @@ async function avisarSeHouveAutoRecuperacao(sock) {
     }
 }
 
-async function downloadAuthStateFromSupabase() {
+// Atualizado 2026-12-07 (auditoria externa, item 1): antes, se a busca no Supabase falhasse
+// (erro de rede, instabilidade momentanea), a funcao so logava um console.error e seguia em
+// frente silenciosamente como se nao houvesse sessao salva nenhuma - o que levaria a pedir
+// QR code novo mesmo com uma sessao valida existindo, so por causa de uma falha transitoria
+// de rede. Agora tenta de novo uma vez antes de desistir, e avisa de forma bem visivel
+// (nivel critico) quando realmente vai continuar sem conseguir restaurar.
+async function downloadAuthStateFromSupabase(tentativa = 1) {
     const { data, error } = await supabase
     .from('whatsapp_auth_state')
     .select('files')
@@ -237,10 +242,18 @@ async function downloadAuthStateFromSupabase() {
     .maybeSingle();
 
 if (error) {
-    console.error('[Auth] Erro ao buscar estado salvo:', error.message);
+    if (tentativa < 2) {
+          console.error(`[Auth] Erro ao buscar estado salvo (tentativa ${tentativa}), tentando novamente em 3s:`, error.message);
+          await new Promise((r) => setTimeout(r, 3000));
+          return downloadAuthStateFromSupabase(tentativa + 1);
+    }
+    console.error(`[Auth] 🚨 CRITICO: falha ao buscar estado salvo no Supabase apos ${tentativa} tentativas (${error.message}). Vou continuar a inicializacao SEM a sessao restaurada - se havia uma sessao valida, isso vai pedir QR code novo desnecessariamente. Verifique a conexao com o Supabase.`);
     return;
 }
-    if (!data || !data.files) return;
+    if (!data || !data.files) {
+          console.log('[Auth] Nenhuma sessao salva encontrada no Supabase - prosseguindo sem restaurar (normal na primeira vez).');
+          return;
+    }
 
 fs.mkdirSync(AUTH_DIR, { recursive: true });
     const files = data.files;
@@ -264,7 +277,21 @@ function uploadAuthStateToSupabaseSerializado() {
     return filaUploadAuthState;
 }
 
-async function uploadAuthStateToSupabase() {
+// Atualizado 2026-12-07 (auditoria externa, item 3): versao que encadeia saveCreds() (grava
+// os arquivos locais) e o upload pro Supabase na MESMA fila, na ordem certa, pra garantir
+// que nunca upload um estado local que ainda esta sendo escrito por uma chamada anterior.
+function salvarCredenciaisSerializado(saveCredsFn) {
+    filaUploadAuthState = filaUploadAuthState
+    .catch(() => {})
+    .then(() => saveCredsFn())
+    .then(() => uploadAuthStateToSupabase());
+    return filaUploadAuthState;
+}
+
+// Atualizado 2026-12-07 (auditoria externa, item 2): agora tenta de novo ate 2 vezes antes
+// de desistir de um upload que falhou, com um pequeno intervalo - uma falha de rede pontual
+// nao deveria custar a gente perder a atualizacao mais recente da sessao.
+async function uploadAuthStateToSupabase(tentativa = 1) {
     try {
           if (!fs.existsSync(AUTH_DIR)) return;
           const filenames = fs.readdirSync(AUTH_DIR);
@@ -278,9 +305,21 @@ async function uploadAuthStateToSupabase() {
           const { error } = await supabase
           .from('whatsapp_auth_state')
           .upsert({ id: AUTH_STATE_ID, files, atualizado_em: new Date().toISOString() });
-          if (error) console.error('[Auth] Erro ao salvar estado:', error.message);
+          if (error) {
+                  if (tentativa < 3) {
+                            console.error(`[Auth] Erro ao salvar estado (tentativa ${tentativa}), tentando novamente em 2s:`, error.message);
+                            await new Promise((r) => setTimeout(r, 2000));
+                            return uploadAuthStateToSupabase(tentativa + 1);
+                  }
+                  console.error(`[Auth] 🚨 Falha ao salvar estado apos ${tentativa} tentativas:`, error.message);
+          }
     } catch (e) {
-          console.error('[Auth] Erro inesperado ao salvar estado:', e.message);
+          if (tentativa < 3) {
+                  console.error(`[Auth] Erro inesperado ao salvar estado (tentativa ${tentativa}), tentando novamente em 2s:`, e.message);
+                  await new Promise((r) => setTimeout(r, 2000));
+                  return uploadAuthStateToSupabase(tentativa + 1);
+          }
+          console.error(`[Auth] 🚨 Erro inesperado ao salvar estado apos ${tentativa} tentativas:`, e.message);
     }
 }
 
@@ -387,9 +426,12 @@ const sock = makeWASocket({
 
 sockRef = sock;
 
+// Atualizado 2026-12-07 (auditoria externa, item 3): saveCreds() e uploadAuthStateToSupabase()
+// agora entram juntos na mesma fila serializada - antes so o upload era serializado, mas o
+// saveCreds() (que escreve os arquivos locais que o upload depois le) podia rodar fora de
+// ordem entre dois 'creds.update' disparados em sequencia rapida durante o pareamento.
 sock.ev.on('creds.update', async () => {
-    await saveCreds();
-    await uploadAuthStateToSupabaseSerializado();
+    await salvarCredenciaisSerializado(saveCreds);
 });
 
 sock.ev.on('connection.update', async (update) => {
@@ -411,6 +453,12 @@ sock.ev.on('connection.update', async (update) => {
                    tentativasReconexaoSeguidas = 0;
                    console.log('[WhatsApp] Conectado!');
                    atualizarSelfJidDasCreds(sock);
+                   // Atualizado 2026-12-07 (auditoria externa, item 4): forca um upload do estado
+                   // de autenticacao pro Supabase assim que a conexao abre de verdade, em vez de
+                   // confiar so no proximo 'creds.update' eventual - garante que uma sessao recem
+                   // conectada fique persistida o quanto antes, mesmo que nenhum evento de credencial
+                   // dispare logo em seguida.
+                   uploadAuthStateToSupabaseSerializado().catch((e) => console.error('[Auth] Erro ao persistir sessao apos conectar:', e.message));
                    await refreshGroupList(sock);
                    await avisarSeHouveAutoRecuperacao(sock);
              }
