@@ -441,12 +441,16 @@ function atualizarSelfJidDasCreds(sock) {
     }
 }
 
+function normalizarJid(jid) {
+    if (typeof jid !== 'string') return '';
+    return jid.trim().toLowerCase().replace(/:\d+(?=@)/, '');
+}
+
 function ehJidDoAugusto(jid) {
-    if (!jid) return false;
-    const bare = jid.split(':')[0];
-    if (AUGUSTO_PHONE_JID && bare === AUGUSTO_PHONE_JID.split('@')[0] + '@s.whatsapp.net') return true;
-    if (selfLidBare && bare === `${selfLidBare}@lid`) return true;
-    return false;
+    const bare = normalizarJid(jid);
+    if (!bare) return false;
+    return bare === normalizarJid(AUGUSTO_PHONE_JID) ||
+        (Boolean(selfLidBare) && bare === `${selfLidBare}@lid`);
 }
 
 function dispararPublicacaoInstantanea(codigo) {
@@ -697,10 +701,10 @@ const { data: veiculo, error: buscaErr } = await supabaseSite
           return true;
     }
 
-const { error: updateErr } = await supabaseSite
+const { data: atualizados, error: updateErr } = await supabaseSite
   .from('veiculos')
   .update({ preco: parsed.valor, status: 'aguardando_publicacao' })
-  .eq('id', veiculo.id);
+  .eq('id', veiculo.id).eq('status', 'preparacao').select('id');
 
   if (updateErr) {
         console.error('[Aprovacao] Erro ao atualizar veiculo:', updateErr.message);
@@ -708,6 +712,10 @@ const { error: updateErr } = await supabaseSite
         return true;
   }
 
+  if (!atualizados?.length) {
+      await enviarComConfirmacao(sock, selfTargetJid, { text: `${parsed.codigo} ja foi processado ou mudou de status.` }, 'Aprovacao-SemAlteracao');
+      return true;
+  }
   dispararPublicacaoInstantanea(parsed.codigo);
 
   await enviarComConfirmacao(
@@ -721,13 +729,19 @@ const { error: updateErr } = await supabaseSite
 
 async function handleIncomingMessage(sock, msg) {
     const remoteJid = msg.key.remoteJid || '';
-    const isSelfChat = ehJidDoAugusto(remoteJid);
+    const isSelfChat = !remoteJid.endsWith('@g.us') && (ehJidDoAugusto(remoteJid) || ehJidDoAugusto(msg.key.remoteJidAlt));
 
-  if (msg.key.fromMe && !isSelfChat) return;
+  if (msg.key.fromMe && !isSelfChat) {
+        if (parseAprovacao(extractText(msg))) console.warn('[Aprovacao] Comando descartado: self-chat nao reconhecido; alt presente=' + Boolean(msg.key.remoteJidAlt));
+        return;
+    }
 
   if (isSelfChat) {
         const texto = extractText(msg);
-        await handleAprovacaoPreco(sock, texto);
+        if (msg.key.fromMe && parseAprovacao(texto)) {
+            console.log('[Aprovacao] Comando autorizado recebido: ' + parseAprovacao(texto).codigo);
+            await handleAprovacaoPreco(sock, texto);
+        }
         return;
   }
 
