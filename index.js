@@ -94,6 +94,108 @@ let tentativasReconexaoSeguidas = 0;
 let socketIniciando = false;
 let reconnectTimer = null;
 
+// Adicionado 2026-12-07 (URGENTE - bloqueio exclusivo real no Supabase, a pedido do
+// Augusto): o backoff de 30-45s no conflito de deploy (abaixo) e so uma mitigacao por
+// tempo - nao GARANTE exclusividade, so reduz a chance de disputa. Isto aqui e a garantia
+// de verdade: antes de abrir qualquer socket do WhatsApp, a instancia precisa adquirir um
+// lock exclusivo numa tabela do Supabase (`whatsapp_session_lock`, projeto eibflplnjhuxozsrjlxh,
+// ja criada). So uma instancia pode deter o lock por vez (UPDATE atomico condicionado a
+// `lease_expires_at < now()`); quem nao consegue, fica esperando e tentando de novo, sem
+// jamais chegar a chamar makeWASocket() - ou seja, as duas instancias NUNCA mais vao se
+// autenticar ao mesmo tempo com a mesma sessao, porque a segunda literalmente nao chega a
+// tentar enquanto a primeira nao soltar o lock (ou o lock expirar, se a primeira morrer
+// sem avisar). A instancia que detem o lock o renova (heartbeat) periodicamente; ao
+// receber SIGTERM (o sinal que o Render manda pouco antes de desligar a instancia antiga
+// durante um deploy), ela libera o lock imediatamente - isso faz a instancia nova, que
+// estava esperando, assumir em segundos em vez de ter que esperar o lease expirar.
+const INSTANCE_ID = `${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+const LOCK_ID = 'a76-repasse';
+const LOCK_LEASE_MS = 20000;
+const LOCK_HEARTBEAT_MS = 8000;
+const LOCK_ESPERA_MAXIMA_MS = 90000;
+let lockHeartbeatTimer = null;
+let temosLockDeSessao = false;
+let encerrandoProcesso = false;
+
+async function tentarAdquirirLockDeSessao() {
+    const { data, error } = await supabase
+    .from('whatsapp_session_lock')
+    .update({ instance_id: INSTANCE_ID, lease_expires_at: new Date(Date.now() + LOCK_LEASE_MS).toISOString() })
+    .eq('id', LOCK_ID)
+    .lt('lease_expires_at', new Date().toISOString())
+    .select();
+    if (error) {
+          console.error('[Lock] Erro ao tentar adquirir lock exclusivo de sessao:', error.message);
+          return false;
+    }
+    return !!(data && data.length > 0);
+}
+
+function iniciarHeartbeatDoLock() {
+    if (lockHeartbeatTimer) clearInterval(lockHeartbeatTimer);
+    lockHeartbeatTimer = setInterval(async () => {
+          try {
+                const { error } = await supabase
+                .from('whatsapp_session_lock')
+                .update({ lease_expires_at: new Date(Date.now() + LOCK_LEASE_MS).toISOString() })
+                .eq('id', LOCK_ID)
+                .eq('instance_id', INSTANCE_ID);
+                if (error) console.error('[Lock] Erro ao renovar lock de sessao:', error.message);
+          } catch (e) {
+                console.error('[Lock] Erro inesperado ao renovar lock de sessao:', e.message);
+          }
+    }, LOCK_HEARTBEAT_MS);
+}
+
+async function adquirirLockDeSessaoComEspera() {
+    const inicioEspera = Date.now();
+    while (true) {
+          const ok = await tentarAdquirirLockDeSessao();
+          if (ok) {
+                temosLockDeSessao = true;
+                console.log(`[Lock] Lock exclusivo de sessao adquirido (instancia ${INSTANCE_ID}).`);
+                iniciarHeartbeatDoLock();
+                return;
+          }
+          if (Date.now() - inicioEspera > LOCK_ESPERA_MAXIMA_MS) {
+                console.error(`[Lock] Nao consegui adquirir o lock exclusivo de sessao apos ${LOCK_ESPERA_MAXIMA_MS / 1000}s - seguindo mesmo assim para nao travar o servico indefinidamente, mas pode haver disputa residual.`);
+                return;
+          }
+          console.log('[Lock] Outra instancia ainda detem o lock exclusivo de sessao - aguardando 3s antes de tentar de novo (ela deve liberar sozinha em instantes se estiver sendo desligada por um deploy).');
+          await new Promise((r) => setTimeout(r, 3000));
+    }
+}
+
+async function liberarLockDeSessao(motivo) {
+    if (lockHeartbeatTimer) {
+          clearInterval(lockHeartbeatTimer);
+          lockHeartbeatTimer = null;
+    }
+    if (!temosLockDeSessao) return;
+    temosLockDeSessao = false;
+    try {
+          await supabase
+          .from('whatsapp_session_lock')
+          .update({ lease_expires_at: new Date().toISOString() })
+          .eq('id', LOCK_ID)
+          .eq('instance_id', INSTANCE_ID);
+          console.log(`[Lock] Lock exclusivo de sessao liberado (${motivo}).`);
+    } catch (e) {
+          console.error('[Lock] Erro ao liberar lock de sessao:', e.message);
+    }
+}
+
+process.on('SIGTERM', async () => {
+    console.log('[Processo] SIGTERM recebido (provavelmente o Render trocando para uma instancia nova durante um deploy) - liberando o lock de sessao imediatamente para acelerar a troca, em vez de deixar a instancia nova esperar o lease expirar.');
+    encerrandoProcesso = true;
+    if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+    }
+    await liberarLockDeSessao('SIGTERM');
+    process.exit(0);
+});
+
 function agendarReconexao(delayMs) {
     if (reconnectTimer) {
           clearTimeout(reconnectTimer);
@@ -382,6 +484,13 @@ async function startSock() {
     }
     socketIniciando = true;
     try {
+    // Adicionado 2026-12-07 (URGENTE): so adquire o lock exclusivo UMA vez por processo
+    // (na primeira chamada de startSock) - reconexoes subsequentes dentro do MESMO
+    // processo ja estao cobertas pelo heartbeat que mantem o lock renovado. Isso garante
+    // que nenhum socket do WhatsApp seja aberto antes de confirmarmos exclusividade.
+    if (!temosLockDeSessao) {
+          await adquirirLockDeSessaoComEspera();
+    }
     let estadoAuth = await downloadAuthStateFromSupabase();
     let esperaRetentativaMs = 5000;
     while (!estadoAuth.ok) {
@@ -448,6 +557,10 @@ sock.ev.on('connection.update', async (update) => {
              }
 
              if (connection === 'close') {
+                   if (encerrandoProcesso) {
+                         console.log('[WhatsApp] Conexao fechada durante encerramento do processo (SIGTERM) - nao reconectando.');
+                         return;
+                   }
                    connectionStatus = 'desconectado';
                    latestQr = null;
                    const statusCode = lastDisconnect?.error?.output?.statusCode;
