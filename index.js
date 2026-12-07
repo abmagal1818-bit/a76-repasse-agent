@@ -31,25 +31,15 @@ const AUGUSTO_PHONE = (process.env.AUGUSTO_PHONE || '').replace(/[^0-9]/g, '');
 const AUGUSTO_PHONE_JID = AUGUSTO_PHONE ? `${AUGUSTO_PHONE}@s.whatsapp.net` : null;
 const NOTIFY_SECRET = process.env.NOTIFY_SECRET || '';
 
-// Adicionado 2026-12-07 (diagnostico de pareamento): permite subir o nivel de log do
-// Baileys sem precisar editar codigo - so setar BAILEYS_LOG_LEVEL=debug (ou 'trace') nas
-// env vars do Render e reiniciar o servico. Nao expõe credenciais (o Baileys ja redige
-// esses campos no logger internamente), mas e bem mais verboso - recomendado deixar em
-// 'warn' (o padrao) fora de uma sessao de diagnostico ativa.
 const BAILEYS_LOG_LEVEL = process.env.BAILEYS_LOG_LEVEL || 'warn';
 if (BAILEYS_LOG_LEVEL !== 'warn') {
     console.warn(`[Diagnostico] BAILEYS_LOG_LEVEL=${BAILEYS_LOG_LEVEL} - logs bem mais verbosos que o normal. Volte pra 'warn' depois de diagnosticar.`);
 }
 
 if (!NOTIFY_SECRET) {
-    console.warn('[Seguranca] ⚠️ NOTIFY_SECRET nao configurado! As rotas /notify-approval, /notify-generic e /qr ficam SEM protecao nenhuma enquanto isso - qualquer pessoa com a URL consegue disparar mensagens ou escanear o QR code. Configure a env var NOTIFY_SECRET no Render assim que possivel.');
+    console.warn('[Seguranca] NOTIFY_SECRET nao configurado! As rotas /notify-approval, /notify-generic e /qr ficam SEM protecao nenhuma enquanto isso - qualquer pessoa com a URL consegue disparar mensagens ou escanear o QR code. Configure a env var NOTIFY_SECRET no Render assim que possivel.');
 }
 
-// Webhook do n8n (self-host) que dispara imediatamente a publicacao de carros
-// aprovados no site/Instagram/Facebook, em vez de esperar o ciclo agendado de 30 min
-// do workflow "A76 Repasse - Publicar Aprovados". Pode ser sobrescrito por env var;
-// se a chamada falhar por qualquer motivo, o ciclo de 30 min continua existindo como
-// rede de seguranca (nao removido do n8n).
 const N8N_PUBLICAR_WEBHOOK_URL = process.env.N8N_PUBLICAR_WEBHOOK_URL
   || 'https://a76-n8n-selfhost.onrender.com/webhook/a76-publicar-aprovados-instant';
 
@@ -67,12 +57,6 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
 
-// Banco/schema onde o site e o pipeline de repasse realmente leem/gravam os veiculos
-// (projeto "Premium Automarcas", schema a76) - diferente do projeto/schema padrao acima,
-// que e so onde ficam as mensagens cruas dos grupos do WhatsApp (repasse_grupo_mensagens).
-// Antes essa funcao de aprovacao consultava o schema padrao (public) deste MESMO projeto,
-// que tem uma tabela veiculos antiga/parada (parou no A76-0130) - por isso toda aprovacao
-// de carro novo (A76-0131 em diante) dava "nao encontrei nenhum carro com esse codigo".
 const SUPABASE_URL_SITE = process.env.SUPABASE_URL_SITE || SUPABASE_URL;
 const SUPABASE_KEY_SITE = process.env.SUPABASE_KEY_SITE || SUPABASE_KEY;
 const supabaseSite = createClient(SUPABASE_URL_SITE, SUPABASE_KEY_SITE, { db: { schema: 'a76' } });
@@ -93,21 +77,20 @@ let decryptFailTimestamps = [];
 let autoRecuperacaoEmAndamento = false;
 let lastConnectAt = 0;
 
-// ---------- Reconexao progressiva (backoff) ----------
-// Antes: reconectava sempre com um delay fixo de 3s, o que gerava um loop martelando o
-// WhatsApp varias vezes por minuto quando a conexao era recusada repetidamente (por
-// exemplo pelo bug do fetchLatestBaileysVersion() descrito abaixo). Agora o delay cresce
-// a cada tentativa consecutiva sem sucesso (1.5s, 3s, 6s, 12s... ate um teto de 5min),
-// com uma variacao aleatoria pra nao bater sempre no mesmo instante. Zera assim que a
-// conexao abre de verdade (connection === 'open').
+// Adicionado 2026-12-07 (URGENTE - diagnostico de notificacoes travadas em "Aguardando
+// mensagem"): registra o horario da ULTIMA vez que um pico de falhas de decrypt foi
+// detectado neste chat consigo mesmo (self-chat / @lid). Usado por enviarComConfirmacao()
+// abaixo pra avisar, no log, quando uma mensagem acabou de ser enviada logo apos (ou
+// durante) uma janela conhecida de instabilidade de sessao - sem isso nao ha como
+// diferenciar, so pelos logs, um envio "normal" de um envio que caiu bem no meio da
+// janela em que o Signal/WhatsApp pode nao conseguir decifrar do outro lado.
+let ultimoPicoDecryptEm = 0;
+const JANELA_INSTABILIDADE_POS_PICO_MS = 3 * 60 * 1000;
+
 const RECONNECT_BASE_MS = 1500;
 const RECONNECT_MAX_MS = 5 * 60 * 1000;
 let tentativasReconexaoSeguidas = 0;
 
-// Adicionado 2026-12-07 (auditoria externa): garante que exista no maximo UM socket ativo
-// e UM temporizador de reconexao pendente por vez. Sem isso, em tese, uma corrida entre o
-// startSock() inicial e uma reconexao agendada (ou duas reconexoes agendadas em sequencia
-// rapida) poderia abrir dois sockets concorrentes disputando a mesma sessao.
 let socketIniciando = false;
 let reconnectTimer = null;
 
@@ -125,7 +108,7 @@ function agendarReconexao(delayMs) {
 function calcularDelayReconexao() {
     const expo = RECONNECT_BASE_MS * Math.pow(2, tentativasReconexaoSeguidas);
     const comTeto = Math.min(expo, RECONNECT_MAX_MS);
-    const jitter = comTeto * (0.8 + Math.random() * 0.4); // +-20%
+    const jitter = comTeto * (0.8 + Math.random() * 0.4);
     return Math.round(jitter);
 }
 
@@ -155,25 +138,10 @@ function registrarFalhaDecrypt() {
     }
 }
 
-// IMPORTANTE - ATUALIZADO 2026-12-07 apos incidente real confirmado: esta funcao disparou
-// as 09:01:50 (BRT) hoje com "15 falhas de decrypt detectadas" bem no meio de uma sessao
-// que JA ESTAVA conectada e funcionando havia ~20 minutos, capturando mensagens reais dos
-// grupos de repasse normalmente. O gatilho (muitas falhas de decrypt em pouco tempo) se
-// mostrou um FALSO POSITIVO disparado por trafego legitimo e pesado (muitos grupos grandes
-// mandando fotos ao mesmo tempo logo apos o pareamento) - nao uma sessao corrompida de
-// verdade. A funcao entao apagou a linha de `whatsapp_auth_state` no Supabase E a pasta
-// local, e forcou `process.exit(1)` - o Render reiniciou o processo (confirmado no evento
-// server_failed as 09:01:52 BRT) e, sem credenciais salvas, o bot teve que pedir QR code
-// de novo, MESMO com o celular ainda mostrando o aparelho como vinculado (prova de que a
-// sessao em si nunca esteve realmente corrompida).
-//
-// Por isso: esta funcao agora SO REGISTRA o evento pra visibilidade (fica no bot_eventos
-// pro Augusto ver que houve um pico de falhas de decrypt), e NAO apaga mais nada nem forca
-// reinicio. Se um dia uma sessao realmente corrompida de verdade precisar ser limpa, isso
-// deve ser uma decisao manual (ver bot_eventos e decidir), nao mais automatica.
 async function recuperarSessaoCorrompida() {
     const quantidade = decryptFailTimestamps.length;
-    originalConsoleError(`[AutoRecovery] ${quantidade} falhas de decrypt detectadas em menos de ${DECRYPT_FAIL_WINDOW_MS / 1000}s. NAO vou apagar credenciais nem reiniciar o processo automaticamente (mudanca de 2026-12-07, apos confirmar que esse gatilho pode ser falso positivo de trafego pesado legitimo). Registrando apenas para visibilidade - se a sessao realmente ficar com problema de verdade (mensagens nao decodificando por muito tempo), decida manualmente se vale limpar a sessao salva.`);
+    originalConsoleError(`[AutoRecovery] ${quantidade} falhas de decrypt detectadas em menos de ${DECRYPT_FAIL_WINDOW_MS / 1000}s. NAO vou apagar credenciais nem reiniciar o processo automaticamente. Registrando apenas para visibilidade.`);
+    ultimoPicoDecryptEm = Date.now();
     try {
           await supabase.from('bot_eventos').insert({
                   tipo: 'pico_falhas_decrypt_sem_acao_automatica',
@@ -182,10 +150,16 @@ async function recuperarSessaoCorrompida() {
     } catch (e) {
           originalConsoleError('[AutoRecovery] Erro ao registrar evento:', e.message);
     }
-    // Reseta a janela de contagem pra nao ficar re-disparando o mesmo aviso a cada nova
-    // falha enquanto o pico ainda estiver em andamento.
     decryptFailTimestamps = [];
     autoRecuperacaoEmAndamento = false;
+
+    // Adicionado 2026-12-07 (URGENTE): avisa o Augusto proativamente assim que detectamos o
+    // pico, em vez de so esperar a proxima conexao abrir pra checar o bot_eventos
+    // nao-notificado. Best-effort - fica registrado no bot_eventos e sera reenviado no
+    // proximo connection==='open' caso ainda esteja marcado como nao-notificado.
+    if (sockRef) {
+          avisarSeHouveAutoRecuperacao(sockRef).catch(() => {});
+    }
 }
 
 const originalConsoleLog = console.log;
@@ -207,38 +181,58 @@ function interceptar(original) {
 console.log = interceptar(originalConsoleLog);
 console.error = interceptar(originalConsoleError);
 
+// Atualizado 2026-12-07 (URGENTE): antes so verificava o tipo de evento antigo
+// 'auto_recovery_sessao_corrompida', que parou de ser gravado quando a limpeza automatica
+// foi desativada - esse aviso proativo nunca mais disparava, mesmo com novos picos de
+// decrypt continuando a acontecer (agora gravados como
+// 'pico_falhas_decrypt_sem_acao_automatica'). Agora verifica os dois tipos de evento.
 async function avisarSeHouveAutoRecuperacao(sock) {
     try {
           const { data, error } = await supabase
           .from('bot_eventos')
-          .select('id, detalhe, criado_em')
-          .eq('tipo', 'auto_recovery_sessao_corrompida')
+          .select('id, tipo, detalhe, criado_em')
+          .in('tipo', ['auto_recovery_sessao_corrompida', 'pico_falhas_decrypt_sem_acao_automatica'])
           .eq('notificado', false)
           .order('criado_em', { ascending: false })
           .limit(1)
           .maybeSingle();
           if (error || !data) return;
           if (!selfTargetJid) return;
-          await sock.sendMessage(selfTargetJid, {
-                  text: `⚠️ O robo detectou uma falha de sessao do WhatsApp e se recuperou sozinho (sem precisar escanear QR de novo). Se alguma aprovacao de preco enviada por volta de ${new Date(data.criado_em).toLocaleString('pt-BR')} nao foi processada, manda de novo.`,
-          });
+          const horario = new Date(data.criado_em).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+          const texto =
+                data.tipo === 'auto_recovery_sessao_corrompida'
+                      ? `O robo detectou uma falha de sessao do WhatsApp e se recuperou sozinho (sem precisar escanear QR de novo). Se alguma aprovacao de preco enviada por volta de ${horario} nao foi processada, manda de novo.`
+                      : `Houve um pico de falhas de descriptografia neste chat por volta de ${horario} (provavelmente trafego pesado logo apos uma reconexao). Se voce mandou alguma aprovacao de preco ("A76-XXXX: valor") perto desse horario e nao recebeu resposta, ou se alguma notificacao minha apareceu travada em "Aguardando mensagem", pode ser por causa disso - a sessao deve ter normalizado sozinha, tenta de novo que deve funcionar.`;
+          await sock.sendMessage(selfTargetJid, { text: texto });
           await supabase.from('bot_eventos').update({ notificado: true }).eq('id', data.id);
     } catch (e) {
           originalConsoleError('[AutoRecovery] Erro ao avisar sobre recuperacao anterior:', e.message);
     }
 }
 
-// Atualizado 2026-12-07 (auditoria externa, item 1 - revisado apos segunda rodada de revisao):
-// diferencia explicitamente dois cenarios bem diferentes:
-//   (a) FALHA DE COMUNICACAO com o Supabase (erro de rede/timeout/servico fora) - nesse caso
-//       NAO devemos seguir em frente como se nao houvesse sessao, porque pode MUITO BEM existir
-//       uma sessao valida que so nao conseguimos ler agora. Retorna { ok: false } depois de
-//       varias tentativas com espera crescente; quem chama (startSock) deve esperar e tentar de
-//       novo, em vez de criar uma sessao nova/pedir QR.
-//   (b) AUSENCIA REAL de credenciais (a consulta funcionou, mas nao ha linha salva ainda - ex:
-//       primeira vez rodando) - isso SIM e seguro seguir em frente pedindo QR normalmente.
-// Retorna { ok: true, restaurou: boolean }. Lanca pra quem chamou decidir o que fazer com
-// { ok: false }.
+// Adicionado 2026-12-07 (URGENTE - item 6 do pedido: "confirmacao efetiva de entrega antes
+// de considerar uma notificacao concluida"). ANTES, todo envio pro self-chat so verificava
+// se sock.sendMessage() lancava excecao, e so logava algo quando dava erro - ou seja, o
+// unico sinal de "deu certo" era SILENCIO nos logs, indistinguivel de "a chamada nem
+// chegou a acontecer". Alem disso, sock.sendMessage() sem erro so confirma que o Baileys
+// entregou a mensagem cifrada pro servidor do WhatsApp - NAO confirma que o celular do
+// Augusto conseguiu decifrar/exibir ela (e e exatamente isso que "Aguardando mensagem"
+// significa do lado de la). Como nao da pra confirmar a decifragem a partir daqui, o
+// maximo que da pra fazer e: (1) logar explicitamente todo envio bem-sucedido-ate-o-
+// -servidor, e (2) avisar quando o envio aconteceu durante/logo apos uma janela de
+// instabilidade de sessao conhecida, ja que esses envios tem mais chance de aparecer
+// como "Aguardando mensagem" do outro lado mesmo sem erro nenhum aqui.
+async function enviarComConfirmacao(sock, jid, conteudo, origemLog) {
+    const dentroDaJanelaDeInstabilidade =
+          ultimoPicoDecryptEm && Date.now() - ultimoPicoDecryptEm < JANELA_INSTABILIDADE_POS_PICO_MS;
+    await sock.sendMessage(jid, conteudo);
+    if (dentroDaJanelaDeInstabilidade) {
+          console.log(`[Envio:${origemLog}] Entregue ao WhatsApp (sem excecao), MAS dentro da janela de instabilidade de sessao pos-pico de decrypt - pode aparecer "Aguardando mensagem" no destino ate a sessao resincronizar. Se nao aparecer em alguns minutos, reenviar costuma resolver.`);
+    } else {
+          console.log(`[Envio:${origemLog}] Entregue ao WhatsApp sem excecao (nao confirma leitura/decifragem no destino).`);
+    }
+}
+
 async function downloadAuthStateFromSupabase(tentativa = 1, maxTentativas = 5) {
     const { data, error } = await supabase
     .from('whatsapp_auth_state')
@@ -253,7 +247,7 @@ if (error) {
           await new Promise((r) => setTimeout(r, espera));
           return downloadAuthStateFromSupabase(tentativa + 1, maxTentativas);
     }
-    console.error(`[Auth] 🚨 CRITICO: falha de comunicacao com o Supabase apos ${tentativa} tentativas (${error.message}). NAO vou tratar isso como "sem sessao" - sinalizando falha de comunicacao pra quem chamou decidir (normalmente: esperar mais e tentar de novo, sem pedir QR).`);
+    console.error(`[Auth] CRITICO: falha de comunicacao com o Supabase apos ${tentativa} tentativas (${error.message}). NAO vou tratar isso como "sem sessao".`);
     return { ok: false };
 }
     if (!data || !data.files) {
@@ -270,12 +264,6 @@ fs.mkdirSync(AUTH_DIR, { recursive: true });
     return { ok: true, restaurou: true };
 }
 
-// Adicionado 2026-12-07 (auditoria externa): o Baileys dispara 'creds.update' varias vezes
-// seguidas durante o pareamento (cada etapa do handshake salva um pedaco novo das
-// credenciais). Antes, cada disparo chamava uploadAuthStateToSupabase() direto, e como essa
-// funcao le TODOS os arquivos da pasta e grava num upsert so, duas chamadas concorrentes
-// podiam se sobrepor e uma delas gravar um estado parcial/desatualizado por cima da outra.
-// Essa fila garante que os uploads rodem um de cada vez, na ordem em que foram pedidos.
 let filaUploadAuthState = Promise.resolve();
 function uploadAuthStateToSupabaseSerializado() {
     filaUploadAuthState = filaUploadAuthState
@@ -284,9 +272,6 @@ function uploadAuthStateToSupabaseSerializado() {
     return filaUploadAuthState;
 }
 
-// Atualizado 2026-12-07 (auditoria externa, item 3): versao que encadeia saveCreds() (grava
-// os arquivos locais) e o upload pro Supabase na MESMA fila, na ordem certa, pra garantir
-// que nunca upload um estado local que ainda esta sendo escrito por uma chamada anterior.
 function salvarCredenciaisSerializado(saveCredsFn) {
     filaUploadAuthState = filaUploadAuthState
     .catch(() => {})
@@ -295,14 +280,6 @@ function salvarCredenciaisSerializado(saveCredsFn) {
     return filaUploadAuthState;
 }
 
-// Atualizado 2026-12-07 (auditoria externa, item 2 - revisado): tenta ate 2 vezes antes de
-// desistir de um upload que falhou (falha de rede pontual nao deveria custar a atualizacao
-// mais recente da sessao). MUDANCA: antes, ao esgotar as tentativas, a funcao so logava um
-// erro critico e retornava normalmente - ninguem que chamou essa funcao tinha como saber
-// que a persistencia realmente falhou. Agora ela LANCA (throw) nesse caso, pra quem chamou
-// (a fila serializada, o handler de creds.update, o handler de connection=open) conseguir
-// detectar a falha de verdade e reagir (web registra em ultimaPersistenciaFalhouEm e loga
-// bem visivel) em vez de achar silenciosamente que esta tudo bem.
 let ultimaPersistenciaFalhouEm = null;
 async function uploadAuthStateToSupabase(tentativa = 1) {
     try {
@@ -324,14 +301,13 @@ async function uploadAuthStateToSupabase(tentativa = 1) {
                             await new Promise((r) => setTimeout(r, 2000));
                             return uploadAuthStateToSupabase(tentativa + 1);
                   }
-                  console.error(`[Auth] 🚨 Falha ao salvar estado apos ${tentativa} tentativas:`, error.message);
+                  console.error(`[Auth] Falha ao salvar estado apos ${tentativa} tentativas:`, error.message);
                   ultimaPersistenciaFalhouEm = new Date().toISOString();
                   throw new Error(`Falha ao persistir auth state no Supabase apos ${tentativa} tentativas: ${error.message}`);
           }
           ultimaPersistenciaFalhouEm = null;
     } catch (e) {
           if (e && e.message && e.message.startsWith('Falha ao persistir auth state')) {
-                  // ja tratado e logado acima - so repropaga.
                   throw e;
           }
           if (tentativa < 3) {
@@ -339,7 +315,7 @@ async function uploadAuthStateToSupabase(tentativa = 1) {
                   await new Promise((r) => setTimeout(r, 2000));
                   return uploadAuthStateToSupabase(tentativa + 1);
           }
-          console.error(`[Auth] 🚨 Erro inesperado ao salvar estado apos ${tentativa} tentativas:`, e.message);
+          console.error(`[Auth] Erro inesperado ao salvar estado apos ${tentativa} tentativas:`, e.message);
           ultimaPersistenciaFalhouEm = new Date().toISOString();
           throw e;
     }
@@ -378,22 +354,6 @@ function dispararPublicacaoInstantanea(codigo) {
     .catch((e) => console.error(`[Publicacao] Falha ao disparar webhook instantaneo para ${codigo} (vai cair no ciclo de 30 min mesmo assim):`, e.message));
 }
 
-// ---------- Versao de protocolo usada para conectar ----------
-// Historico do bug (resolvido em 2026-12-06): fetchLatestBaileysVersion() busca um
-// arquivo JSON estatico no repositorio do Baileys no GitHub (nao pergunta ao WhatsApp).
-// Esse arquivo so e atualizado por um job semanal do proprio Baileys. Entre ~30/11 e
-// 01/12/2026 o WhatsApp passou a rejeitar a versao que estava nesse arquivo (ainda
-// rejeitada mesmo agora, dias depois - https://github.com/WhiskeySockets/Baileys/issues/2943),
-// e toda tentativa de conexao recebia "statusCode: 405" sem nem chegar a gerar QR code -
-// exatamente o sintoma que tivemos aqui. A correcao recomendada pelos mantenedores e usar
-// fetchLatestWaWebVersion(), que le a versao direto do service worker publico do proprio
-// web.whatsapp.com (sw.js) - a mesma versao que o WhatsApp Web oficial usa, sempre em dia.
-// Mantemos fetchLatestBaileysVersion() como fallback só se a busca acima falhar (rede fora,
-// por exemplo), para o processo nao travar sem tentar nada.
-//
-// Nota 2026-12-07 (auditoria externa confirmou funcionando): NAO alterar essa funcao nem
-// trocar de versao do Baileys sem necessidade comprovada - o 405 ja nao aparece mais nos
-// logs desde que essa correcao foi implantada.
 async function resolverVersaoProtocolo() {
     try {
           const resultado = await fetchLatestWaWebVersion({});
@@ -416,27 +376,12 @@ async function resolverVersaoProtocolo() {
 }
 
 async function startSock() {
-    // Adicionado 2026-12-07 (auditoria externa): impede que duas chamadas de startSock()
-    // rodem ao mesmo tempo (ex: uma reconexao agendada disparando antes da anterior
-    // terminar de subir). Enquanto um socket esta sendo criado, qualquer nova chamada e
-    // ignorada - quem precisar de outra tentativa cai no fluxo normal de reconexao via
-    // connection.update/close.
     if (socketIniciando) {
           console.log('[WhatsApp] startSock() ja em andamento - ignorando chamada duplicada.');
           return sockRef;
     }
     socketIniciando = true;
     try {
-    // Atualizado 2026-12-07 (auditoria externa, segunda rodada, item 1): antes o retorno
-    // dessa funcao era ignorado - mesmo numa falha de COMUNICACAO com o Supabase (rede
-    // fora, timeout), o codigo seguia em frente e chamava useMultiFileAuthState/makeWASocket
-    // normalmente, o que na pratica cria uma sessao vazia/nao-autenticada e acaba pedindo
-    // QR code novo, MESMO QUE a sessao real estivesse perfeitamente valida e so nao desse
-    // pra confirmar isso no momento. Agora: se vier { ok: false } (falha de comunicacao,
-    // nao ausencia real de credenciais), esperamos um pouco e tentamos buscar de novo,
-    // em vez de prosseguir - sem limite de tentativas aqui, porque desistir e seguir sem
-    // a sessao e pior do que esperar mais um pouco (o endpoint /qr-status continua
-    // reportando 'verificando_sessao' nesse meio tempo, entao da pra ver que nao travou).
     let estadoAuth = await downloadAuthStateFromSupabase();
     let esperaRetentativaMs = 5000;
     while (!estadoAuth.ok) {
@@ -455,12 +400,6 @@ async function startSock() {
 const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
     const version = await resolverVersaoProtocolo();
 
-// Adicionado 2026-12-07 (diagnostico de pareamento): antes usavamos um identificador de
-// navegador totalmente customizado (['A76 Repasse Agent', 'Chrome', '1.0']). O WhatsApp as
-// vezes rejeita silenciosamente (ou expira sem aviso claro) a vinculacao de um "navegador"
-// que ele nao reconhece como um dos perfis padrao - trocando para Browsers.ubuntu('Chrome'),
-// um perfil padrao e testado da propria biblioteca Baileys, eliminamos essa variavel como
-// possivel causa do "QR refs attempts ended" (408) que estamos vendo.
 const sock = makeWASocket({
     version,
     auth: state,
@@ -471,19 +410,11 @@ const sock = makeWASocket({
 
 sockRef = sock;
 
-// Atualizado 2026-12-07 (auditoria externa, item 3): saveCreds() e uploadAuthStateToSupabase()
-// agora entram juntos na mesma fila serializada - antes so o upload era serializado, mas o
-// saveCreds() (que escreve os arquivos locais que o upload depois le) podia rodar fora de
-// ordem entre dois 'creds.update' disparados em sequencia rapida durante o pareamento.
 sock.ev.on('creds.update', async () => {
     try {
           await salvarCredenciaisSerializado(saveCreds);
     } catch (e) {
-          // Nao deixa isso virar unhandledRejection (que derrubaria o processo). A falha
-          // ja foi logada dentro de uploadAuthStateToSupabase com nivel critico; aqui so
-          // garantimos que o processo continua rodando - a sessao local ainda esta valida
-          // em disco, so a copia no Supabase que ficou desatualizada temporariamente.
-          console.error('[Auth] 🚨 Falha ao persistir credenciais apos creds.update (processo continua rodando, mas o backup no Supabase ficou desatualizado):', e.message);
+          console.error('[Auth] Falha ao persistir credenciais apos creds.update (processo continua rodando, mas o backup no Supabase ficou desatualizado):', e.message);
     }
 });
 
@@ -506,22 +437,11 @@ sock.ev.on('connection.update', async (update) => {
                    tentativasReconexaoSeguidas = 0;
                    console.log('[WhatsApp] Conectado!');
                    atualizarSelfJidDasCreds(sock);
-                   // Atualizado 2026-12-07 (auditoria externa, item 4): forca um upload do estado
-                   // de autenticacao pro Supabase assim que a conexao abre de verdade, em vez de
-                   // confiar so no proximo 'creds.update' eventual - garante que uma sessao recem
-                   // conectada fique persistida o quanto antes, mesmo que nenhum evento de credencial
-                   // dispare logo em seguida.
-                   // Atualizado 2026-12-07 (auditoria externa, segunda rodada, item 3): antes isso
-                   // so disparava o upload em segundo plano (fire-and-forget) sem confirmar se deu
-                   // certo. Agora aguardamos o resultado de verdade e logamos uma confirmacao
-                   // explicita de sucesso ou falha - continuamos a inicializacao (refreshGroupList
-                   // etc.) de qualquer jeito, ja que a sessao local em disco ja esta valida mesmo
-                   // que o backup no Supabase tenha falhado momentaneamente.
                    try {
                          await uploadAuthStateToSupabaseSerializado();
-                         console.log('[Auth] ✅ Sessao persistida com sucesso no Supabase apos conectar.');
+                         console.log('[Auth] Sessao persistida com sucesso no Supabase apos conectar.');
                    } catch (e) {
-                         console.error('[Auth] 🚨 Falha ao confirmar persistencia da sessao no Supabase apos conectar (sessao local em disco continua valida):', e.message);
+                         console.error('[Auth] Falha ao confirmar persistencia da sessao no Supabase apos conectar (sessao local em disco continua valida):', e.message);
                    }
                    await refreshGroupList(sock);
                    await avisarSeHouveAutoRecuperacao(sock);
@@ -529,11 +449,6 @@ sock.ev.on('connection.update', async (update) => {
 
              if (connection === 'close') {
                    connectionStatus = 'desconectado';
-                   // Adicionado 2026-12-07 (auditoria externa): limpa o QR anterior assim que a
-                   // conexao cai. Antes, se a reconexao demorasse (o backoff progressivo pode
-                   // chegar a varios minutos), a pagina /qr continuava mostrando um QR code ja
-                   // expirado/invalido ate o proximo evento 'qr' chegar - explicando casos onde o
-                   // WhatsApp recusava um QR que parecia valido na tela mas ja tinha morrido.
                    latestQr = null;
                    const statusCode = lastDisconnect?.error?.output?.statusCode;
                    const motivoDetalhado = lastDisconnect?.error?.message || lastDisconnect?.error?.output?.payload?.message || '(sem detalhe)';
@@ -615,11 +530,11 @@ const { data: veiculo, error: buscaErr } = await supabaseSite
         return true;
   }
     if (!veiculo) {
-          await sock.sendMessage(selfTargetJid, { text: `Nao encontrei nenhum carro com o codigo ${parsed.codigo}.` });
+          await enviarComConfirmacao(sock, selfTargetJid, { text: `Nao encontrei nenhum carro com o codigo ${parsed.codigo}.` }, 'Aprovacao-NaoEncontrado');
           return true;
     }
     if (veiculo.status !== 'preparacao') {
-          await sock.sendMessage(selfTargetJid, { text: `${parsed.codigo} ja esta com status "${veiculo.status}", nao precisa aprovar de novo.` });
+          await enviarComConfirmacao(sock, selfTargetJid, { text: `${parsed.codigo} ja esta com status "${veiculo.status}", nao precisa aprovar de novo.` }, 'Aprovacao-JaAprovado');
           return true;
     }
 
@@ -630,15 +545,18 @@ const { error: updateErr } = await supabaseSite
 
   if (updateErr) {
         console.error('[Aprovacao] Erro ao atualizar veiculo:', updateErr.message);
-        await sock.sendMessage(selfTargetJid, { text: `Deu erro ao aprovar ${parsed.codigo}. Tenta de novo em alguns minutos.` });
+        await enviarComConfirmacao(sock, selfTargetJid, { text: `Deu erro ao aprovar ${parsed.codigo}. Tenta de novo em alguns minutos.` }, 'Aprovacao-ErroUpdate');
         return true;
   }
 
   dispararPublicacaoInstantanea(parsed.codigo);
 
-  await sock.sendMessage(selfTargetJid, {
-        text: `✅ ${parsed.codigo} (${veiculo.marca} ${veiculo.modelo}) aprovado com valor R$ ${parsed.valor.toLocaleString('pt-BR')}. Vou publicar no site e no Instagram/Facebook em instantes.`,
-  });
+  await enviarComConfirmacao(
+        sock,
+        selfTargetJid,
+        { text: `${parsed.codigo} (${veiculo.marca} ${veiculo.modelo}) aprovado com valor R$ ${parsed.valor.toLocaleString('pt-BR')}. Vou publicar no site e no Instagram/Facebook em instantes.` },
+        'Aprovacao-Confirmacao'
+  );
     return true;
 }
 
@@ -656,10 +574,6 @@ async function handleIncomingMessage(sock, msg) {
 
   if (!remoteJid.endsWith('@g.us')) return;
 
-// Adicionado 2026-12-07 (auditoria externa): antes, uma lista TARGET_GROUP_IDS vazia
-// significava "nenhum filtro" e o bot processava e gravava mensagens de QUALQUER grupo em
-// que estivesse. Agora, lista vazia = nenhum grupo autorizado (falha fechada) - evita
-// coletar mensagens de grupos nao intencionais caso a env var seja apagada por engano.
 if (TARGET_GROUP_IDS.length === 0) {
     console.warn('[Grupos] TARGET_GROUP_IDS vazio - ignorando mensagem de grupo (nenhum grupo autorizado). Configure a env var pra voltar a ler os grupos de repasse.');
     return;
@@ -718,12 +632,6 @@ app.get('/qr-status', (req, res) => {
     res.json({ status: connectionStatus, hasQr: !!latestQr, qrAgeMs: latestQr ? Date.now() - latestQrAt : null, tentativasReconexaoSeguidas });
 });
 
-// Adicionado 2026-12-07 (auditoria externa): protege a rota /qr. Enquanto o QR code estiver
-// valido, quem acessa essa URL consegue vincular um novo aparelho na conta do WhatsApp -
-// entao, se NOTIFY_SECRET estiver configurado, agora exige ?key=SECRET (ou o mesmo header
-// x-notify-secret usado nas rotas de notificacao) pra ver a pagina. Se NOTIFY_SECRET nao
-// estiver configurado, a rota continua acessivel sem senha (pra nao travar quem ainda nao
-// configurou essa env var) mas um aviso ja fica nos logs desde o boot.
 function autorizadoParaQr(req) {
     if (!NOTIFY_SECRET) return true;
     const chave = req.query.key || req.header('x-notify-secret');
@@ -731,11 +639,6 @@ function autorizadoParaQr(req) {
 }
 
 app.get('/qr', async (req, res) => {
-    // Adicionado 2026-12-07 (diagnostico de pareamento, item 2 do pedido): garante que esta
-    // pagina nunca seja servida de algum cache intermediario (proxy/CDN/navegador) - sem
-    // isso, era possivel em teoria ver um QR code velho mesmo depois dele ja ter expirado e
-    // sido substituido por um novo (latestQr ja e limpo no close/open, isso aqui e so pra
-    // garantir que a resposta HTTP em si tambem nunca fique em cache).
     res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.set('Pragma', 'no-cache');
     if (!autorizadoParaQr(req)) {
@@ -787,13 +690,6 @@ app.get('/self-jid', (req, res) => {
     });
 });
 
-// Adicionado 2026-12-07 (diagnostico de pareamento, item 3 do pedido): caminho alternativo
-// ao QR code. Em vez de escanear um codigo, o WhatsApp oferece "Vincular com numero de
-// telefone", onde voce digita um codigo de 8 caracteres gerado aqui. Isso evita qualquer
-// problema especifico do fluxo de QR (camera, expiracao rapida, etc) - se o 408 for algo
-// relacionado so ao QR, pareamento por codigo pode funcionar mesmo assim.
-// So funciona enquanto a sessao ainda nao estiver registrada (antes do primeiro escaneamento
-// bem-sucedido) e exige a mesma NOTIFY_SECRET das outras rotas sensiveis.
 app.post('/pair-code', async (req, res) => {
     if (NOTIFY_SECRET && req.header('x-notify-secret') !== NOTIFY_SECRET && req.query.key !== NOTIFY_SECRET) {
           return res.status(401).json({ error: 'nao autorizado' });
@@ -806,7 +702,7 @@ app.post('/pair-code', async (req, res) => {
     }
     const telefone = (req.body?.telefone || req.query.telefone || '').replace(/\D/g, '');
     if (!telefone || telefone.length < 10) {
-          return res.status(400).json({ error: 'informe "telefone" com DDI+DDD+numero, só dígitos (ex: 5511999999999)' });
+          return res.status(400).json({ error: 'informe "telefone" com DDI+DDD+numero, so digitos (ex: 5511999999999)' });
     }
     try {
           const code = await sockRef.requestPairingCode(telefone);
@@ -834,7 +730,7 @@ app.post('/notify-approval', async (req, res) => {
     }
 
            const linhas = [
-                 `🚗 Novo repasse pronto pra revisar: ${codigo}`,
+                 `Novo repasse pronto pra revisar: ${codigo}`,
                  `${marca || ''} ${modelo || ''} ${ano || ''}`.trim(),
                  km != null ? `KM: ${Number(km).toLocaleString('pt-BR')}` : null,
                  cambio ? `Cambio: ${cambio}` : null,
@@ -848,7 +744,7 @@ app.post('/notify-approval', async (req, res) => {
                ].filter(Boolean);
 
            try {
-                 await sockRef.sendMessage(selfTargetJid, { text: linhas.join('\n') });
+                 await enviarComConfirmacao(sockRef, selfTargetJid, { text: linhas.join('\n') }, `NotifyApproval-${codigo}`);
                  return res.json({ ok: true, enviadoPara: selfTargetJid });
            } catch (e) {
                  console.error('[Notificacao] Erro ao enviar:', e.message);
@@ -871,7 +767,7 @@ app.post('/notify-generic', async (req, res) => {
           return res.status(400).json({ error: 'texto e obrigatorio' });
     }
     try {
-          await sockRef.sendMessage(selfTargetJid, { text: texto });
+          await enviarComConfirmacao(sockRef, selfTargetJid, { text: texto }, 'NotifyGenerico');
           return res.json({ ok: true, enviadoPara: selfTargetJid });
     } catch (e) {
           console.error('[Notificacao Generica] Erro ao enviar:', e.message);
