@@ -391,7 +391,10 @@ function uploadAuthStateToSupabaseSerializado() {
 function salvarCredenciaisSerializado(saveCredsFn) {
     filaUploadAuthState = filaUploadAuthState
     .catch(() => {})
-    .then(() => saveCredsFn())
+    .then(() => {
+        if (!temosLockDeSessao || encerrandoProcesso) throw new Error('Persistencia sem lock exclusivo');
+        return saveCredsFn();
+    })
     .then(() => uploadAuthStateToSupabase());
     return filaUploadAuthState;
 }
@@ -399,6 +402,7 @@ function salvarCredenciaisSerializado(saveCredsFn) {
 let ultimaPersistenciaFalhouEm = null;
 async function uploadAuthStateToSupabase(tentativa = 1) {
     try {
+          if (!temosLockDeSessao || encerrandoProcesso) throw new Error('Backup sem lock exclusivo');
           if (!fs.existsSync(AUTH_DIR)) return;
           const filenames = fs.readdirSync(AUTH_DIR);
           const files = {};
@@ -495,6 +499,7 @@ async function resolverVersaoProtocolo() {
     }
 }
 
+let authRestauradoNesteProcesso = false;
 async function startSock() {
     if (socketIniciando) {
           console.log('[WhatsApp] startSock() ja em andamento - ignorando chamada duplicada.');
@@ -509,7 +514,8 @@ async function startSock() {
     if (!temosLockDeSessao) {
           await adquirirLockDeSessaoComEspera();
     }
-    let estadoAuth = await downloadAuthStateFromSupabase();
+    if (!authRestauradoNesteProcesso) {
+let estadoAuth = await downloadAuthStateFromSupabase();
     let esperaRetentativaMs = 5000;
     while (!estadoAuth.ok) {
           connectionStatus = 'verificando_sessao';
@@ -524,7 +530,14 @@ async function startSock() {
           console.log('[Auth] Confirmado: nao ha sessao salva ainda (ausencia real de credenciais) - prosseguindo para gerar QR/pareamento novo, normalmente.');
     }
 
+authRestauradoNesteProcesso = true;
+    } else {
+        await filaUploadAuthState;
+    }
+
 const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    const setKeysOriginal = state.keys.set.bind(state.keys);
+    state.keys.set = (data) => salvarCredenciaisSerializado(() => setKeysOriginal(data));
     const version = await resolverVersaoProtocolo();
     if (!temosLockDeSessao || encerrandoProcesso) throw new Error('Sessao sem lock exclusivo');
 
