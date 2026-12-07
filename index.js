@@ -133,18 +133,32 @@ async function tentarAdquirirLockDeSessao() {
 
 function iniciarHeartbeatDoLock() {
     if (lockHeartbeatTimer) clearInterval(lockHeartbeatTimer);
+    let renovando = false;
+    let ultimaRenovacao = Date.now();
+    let prazoLocal = Date.now() + LOCK_LEASE_MS - 3000;
+    const parar = () => {
+        temosLockDeSessao = false;
+        encerrandoProcesso = true;
+        console.error('[Lock] Exclusividade perdida; encerrando processo sem logout.');
+        process.exit(1);
+    };
     lockHeartbeatTimer = setInterval(async () => {
-          try {
-                const { error } = await supabase
-                .from('whatsapp_session_lock')
-                .update({ lease_expires_at: new Date(Date.now() + LOCK_LEASE_MS).toISOString() })
-                .eq('id', LOCK_ID)
-                .eq('instance_id', INSTANCE_ID);
-                if (error) console.error('[Lock] Erro ao renovar lock de sessao:', error.message);
-          } catch (e) {
-                console.error('[Lock] Erro inesperado ao renovar lock de sessao:', e.message);
-          }
-    }, LOCK_HEARTBEAT_MS);
+        if (Date.now() >= prazoLocal) return parar();
+        if (renovando || encerrandoProcesso || Date.now() - ultimaRenovacao < LOCK_HEARTBEAT_MS) return;
+        renovando = true;
+        try {
+            const inicio = Date.now();
+            const { data, error } = await supabase.from('whatsapp_session_lock')
+                .update({ lease_expires_at: new Date(inicio + LOCK_LEASE_MS).toISOString() })
+                .eq('id', LOCK_ID).eq('instance_id', INSTANCE_ID)
+                .gt('lease_expires_at', new Date(inicio).toISOString()).select('id');
+            if (error || !data?.length || Date.now() >= prazoLocal) return parar();
+            prazoLocal = inicio + LOCK_LEASE_MS - 3000;
+            ultimaRenovacao = inicio;
+        } catch (e) {
+            parar();
+        } finally { renovando = false; }
+    }, 1000);
 }
 
 async function adquirirLockDeSessaoComEspera() {
@@ -158,8 +172,8 @@ async function adquirirLockDeSessaoComEspera() {
                 return;
           }
           if (Date.now() - inicioEspera > LOCK_ESPERA_MAXIMA_MS) {
-                console.error(`[Lock] Nao consegui adquirir o lock exclusivo de sessao apos ${LOCK_ESPERA_MAXIMA_MS / 1000}s - seguindo mesmo assim para nao travar o servico indefinidamente, mas pode haver disputa residual.`);
-                return;
+                console.error('[Lock] Prazo de espera excedido; continuando a aguardar sem abrir socket.');
+                await new Promise((r) => setTimeout(r, 5000));
           }
           console.log('[Lock] Outra instancia ainda detem o lock exclusivo de sessao - aguardando 3s antes de tentar de novo (ela deve liberar sozinha em instantes se estiver sendo desligada por um deploy).');
           await new Promise((r) => setTimeout(r, 3000));
@@ -512,6 +526,7 @@ async function startSock() {
 
 const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
     const version = await resolverVersaoProtocolo();
+    if (!temosLockDeSessao || encerrandoProcesso) throw new Error('Sessao sem lock exclusivo');
 
 const sock = makeWASocket({
     version,
