@@ -228,13 +228,18 @@ async function avisarSeHouveAutoRecuperacao(sock) {
     }
 }
 
-// Atualizado 2026-12-07 (auditoria externa, item 1): antes, se a busca no Supabase falhasse
-// (erro de rede, instabilidade momentanea), a funcao so logava um console.error e seguia em
-// frente silenciosamente como se nao houvesse sessao salva nenhuma - o que levaria a pedir
-// QR code novo mesmo com uma sessao valida existindo, so por causa de uma falha transitoria
-// de rede. Agora tenta de novo uma vez antes de desistir, e avisa de forma bem visivel
-// (nivel critico) quando realmente vai continuar sem conseguir restaurar.
-async function downloadAuthStateFromSupabase(tentativa = 1) {
+// Atualizado 2026-12-07 (auditoria externa, item 1 - revisado apos segunda rodada de revisao):
+// diferencia explicitamente dois cenarios bem diferentes:
+//   (a) FALHA DE COMUNICACAO com o Supabase (erro de rede/timeout/servico fora) - nesse caso
+//       NAO devemos seguir em frente como se nao houvesse sessao, porque pode MUITO BEM existir
+//       uma sessao valida que so nao conseguimos ler agora. Retorna { ok: false } depois de
+//       varias tentativas com espera crescente; quem chama (startSock) deve esperar e tentar de
+//       novo, em vez de criar uma sessao nova/pedir QR.
+//   (b) AUSENCIA REAL de credenciais (a consulta funcionou, mas nao ha linha salva ainda - ex:
+//       primeira vez rodando) - isso SIM e seguro seguir em frente pedindo QR normalmente.
+// Retorna { ok: true, restaurou: boolean }. Lanca pra quem chamou decidir o que fazer com
+// { ok: false }.
+async function downloadAuthStateFromSupabase(tentativa = 1, maxTentativas = 5) {
     const { data, error } = await supabase
     .from('whatsapp_auth_state')
     .select('files')
@@ -242,17 +247,18 @@ async function downloadAuthStateFromSupabase(tentativa = 1) {
     .maybeSingle();
 
 if (error) {
-    if (tentativa < 2) {
-          console.error(`[Auth] Erro ao buscar estado salvo (tentativa ${tentativa}), tentando novamente em 3s:`, error.message);
-          await new Promise((r) => setTimeout(r, 3000));
-          return downloadAuthStateFromSupabase(tentativa + 1);
+    if (tentativa < maxTentativas) {
+          const espera = Math.min(3000 * tentativa, 15000);
+          console.error(`[Auth] Erro de comunicacao ao buscar estado salvo (tentativa ${tentativa}/${maxTentativas}), tentando de novo em ${espera / 1000}s:`, error.message);
+          await new Promise((r) => setTimeout(r, espera));
+          return downloadAuthStateFromSupabase(tentativa + 1, maxTentativas);
     }
-    console.error(`[Auth] 🚨 CRITICO: falha ao buscar estado salvo no Supabase apos ${tentativa} tentativas (${error.message}). Vou continuar a inicializacao SEM a sessao restaurada - se havia uma sessao valida, isso vai pedir QR code novo desnecessariamente. Verifique a conexao com o Supabase.`);
-    return;
+    console.error(`[Auth] 🚨 CRITICO: falha de comunicacao com o Supabase apos ${tentativa} tentativas (${error.message}). NAO vou tratar isso como "sem sessao" - sinalizando falha de comunicacao pra quem chamou decidir (normalmente: esperar mais e tentar de novo, sem pedir QR).`);
+    return { ok: false };
 }
     if (!data || !data.files) {
-          console.log('[Auth] Nenhuma sessao salva encontrada no Supabase - prosseguindo sem restaurar (normal na primeira vez).');
-          return;
+          console.log('[Auth] Consulta ao Supabase funcionou e nao ha sessao salva (ausencia real de credenciais) - prosseguindo sem restaurar (normal na primeira vez).');
+          return { ok: true, restaurou: false };
     }
 
 fs.mkdirSync(AUTH_DIR, { recursive: true });
@@ -261,6 +267,7 @@ fs.mkdirSync(AUTH_DIR, { recursive: true });
           fs.writeFileSync(path.join(AUTH_DIR, filename), Buffer.from(base64Content, 'base64'));
     }
     console.log(`[Auth] Restaurada sessao salva (${Object.keys(files).length} arquivos).`);
+    return { ok: true, restaurou: true };
 }
 
 // Adicionado 2026-12-07 (auditoria externa): o Baileys dispara 'creds.update' varias vezes
@@ -288,9 +295,15 @@ function salvarCredenciaisSerializado(saveCredsFn) {
     return filaUploadAuthState;
 }
 
-// Atualizado 2026-12-07 (auditoria externa, item 2): agora tenta de novo ate 2 vezes antes
-// de desistir de um upload que falhou, com um pequeno intervalo - uma falha de rede pontual
-// nao deveria custar a gente perder a atualizacao mais recente da sessao.
+// Atualizado 2026-12-07 (auditoria externa, item 2 - revisado): tenta ate 2 vezes antes de
+// desistir de um upload que falhou (falha de rede pontual nao deveria custar a atualizacao
+// mais recente da sessao). MUDANCA: antes, ao esgotar as tentativas, a funcao so logava um
+// erro critico e retornava normalmente - ninguem que chamou essa funcao tinha como saber
+// que a persistencia realmente falhou. Agora ela LANCA (throw) nesse caso, pra quem chamou
+// (a fila serializada, o handler de creds.update, o handler de connection=open) conseguir
+// detectar a falha de verdade e reagir (web registra em ultimaPersistenciaFalhouEm e loga
+// bem visivel) em vez de achar silenciosamente que esta tudo bem.
+let ultimaPersistenciaFalhouEm = null;
 async function uploadAuthStateToSupabase(tentativa = 1) {
     try {
           if (!fs.existsSync(AUTH_DIR)) return;
@@ -312,14 +325,23 @@ async function uploadAuthStateToSupabase(tentativa = 1) {
                             return uploadAuthStateToSupabase(tentativa + 1);
                   }
                   console.error(`[Auth] 🚨 Falha ao salvar estado apos ${tentativa} tentativas:`, error.message);
+                  ultimaPersistenciaFalhouEm = new Date().toISOString();
+                  throw new Error(`Falha ao persistir auth state no Supabase apos ${tentativa} tentativas: ${error.message}`);
           }
+          ultimaPersistenciaFalhouEm = null;
     } catch (e) {
+          if (e && e.message && e.message.startsWith('Falha ao persistir auth state')) {
+                  // ja tratado e logado acima - so repropaga.
+                  throw e;
+          }
           if (tentativa < 3) {
                   console.error(`[Auth] Erro inesperado ao salvar estado (tentativa ${tentativa}), tentando novamente em 2s:`, e.message);
                   await new Promise((r) => setTimeout(r, 2000));
                   return uploadAuthStateToSupabase(tentativa + 1);
           }
           console.error(`[Auth] 🚨 Erro inesperado ao salvar estado apos ${tentativa} tentativas:`, e.message);
+          ultimaPersistenciaFalhouEm = new Date().toISOString();
+          throw e;
     }
 }
 
@@ -405,7 +427,30 @@ async function startSock() {
     }
     socketIniciando = true;
     try {
-    await downloadAuthStateFromSupabase();
+    // Atualizado 2026-12-07 (auditoria externa, segunda rodada, item 1): antes o retorno
+    // dessa funcao era ignorado - mesmo numa falha de COMUNICACAO com o Supabase (rede
+    // fora, timeout), o codigo seguia em frente e chamava useMultiFileAuthState/makeWASocket
+    // normalmente, o que na pratica cria uma sessao vazia/nao-autenticada e acaba pedindo
+    // QR code novo, MESMO QUE a sessao real estivesse perfeitamente valida e so nao desse
+    // pra confirmar isso no momento. Agora: se vier { ok: false } (falha de comunicacao,
+    // nao ausencia real de credenciais), esperamos um pouco e tentamos buscar de novo,
+    // em vez de prosseguir - sem limite de tentativas aqui, porque desistir e seguir sem
+    // a sessao e pior do que esperar mais um pouco (o endpoint /qr-status continua
+    // reportando 'verificando_sessao' nesse meio tempo, entao da pra ver que nao travou).
+    let estadoAuth = await downloadAuthStateFromSupabase();
+    let esperaRetentativaMs = 5000;
+    while (!estadoAuth.ok) {
+          connectionStatus = 'verificando_sessao';
+          console.error(`[Auth] Nao foi possivel confirmar o estado da sessao no Supabase (falha de comunicacao) - aguardando ${esperaRetentativaMs / 1000}s antes de tentar de novo, SEM prosseguir para criar um socket novo.`);
+          await new Promise((r) => setTimeout(r, esperaRetentativaMs));
+          esperaRetentativaMs = Math.min(esperaRetentativaMs * 1.5, 60000);
+          estadoAuth = await downloadAuthStateFromSupabase();
+    }
+    if (estadoAuth.restaurou) {
+          console.log('[Auth] Sessao existente confirmada e restaurada - prosseguindo com a sessao recuperada (sem novo pareamento).');
+    } else {
+          console.log('[Auth] Confirmado: nao ha sessao salva ainda (ausencia real de credenciais) - prosseguindo para gerar QR/pareamento novo, normalmente.');
+    }
 
 const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
     const version = await resolverVersaoProtocolo();
@@ -431,7 +476,15 @@ sockRef = sock;
 // saveCreds() (que escreve os arquivos locais que o upload depois le) podia rodar fora de
 // ordem entre dois 'creds.update' disparados em sequencia rapida durante o pareamento.
 sock.ev.on('creds.update', async () => {
-    await salvarCredenciaisSerializado(saveCreds);
+    try {
+          await salvarCredenciaisSerializado(saveCreds);
+    } catch (e) {
+          // Nao deixa isso virar unhandledRejection (que derrubaria o processo). A falha
+          // ja foi logada dentro de uploadAuthStateToSupabase com nivel critico; aqui so
+          // garantimos que o processo continua rodando - a sessao local ainda esta valida
+          // em disco, so a copia no Supabase que ficou desatualizada temporariamente.
+          console.error('[Auth] 🚨 Falha ao persistir credenciais apos creds.update (processo continua rodando, mas o backup no Supabase ficou desatualizado):', e.message);
+    }
 });
 
 sock.ev.on('connection.update', async (update) => {
@@ -458,7 +511,18 @@ sock.ev.on('connection.update', async (update) => {
                    // confiar so no proximo 'creds.update' eventual - garante que uma sessao recem
                    // conectada fique persistida o quanto antes, mesmo que nenhum evento de credencial
                    // dispare logo em seguida.
-                   uploadAuthStateToSupabaseSerializado().catch((e) => console.error('[Auth] Erro ao persistir sessao apos conectar:', e.message));
+                   // Atualizado 2026-12-07 (auditoria externa, segunda rodada, item 3): antes isso
+                   // so disparava o upload em segundo plano (fire-and-forget) sem confirmar se deu
+                   // certo. Agora aguardamos o resultado de verdade e logamos uma confirmacao
+                   // explicita de sucesso ou falha - continuamos a inicializacao (refreshGroupList
+                   // etc.) de qualquer jeito, ja que a sessao local em disco ja esta valida mesmo
+                   // que o backup no Supabase tenha falhado momentaneamente.
+                   try {
+                         await uploadAuthStateToSupabaseSerializado();
+                         console.log('[Auth] ✅ Sessao persistida com sucesso no Supabase apos conectar.');
+                   } catch (e) {
+                         console.error('[Auth] 🚨 Falha ao confirmar persistencia da sessao no Supabase apos conectar (sessao local em disco continua valida):', e.message);
+                   }
                    await refreshGroupList(sock);
                    await avisarSeHouveAutoRecuperacao(sock);
              }
