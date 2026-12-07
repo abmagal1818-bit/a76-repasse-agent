@@ -11,6 +11,7 @@ const {
     fetchLatestBaileysVersion,
     fetchLatestWaWebVersion,
     downloadMediaMessage,
+    Browsers,
 } = require('@whiskeysockets/baileys');
 const fs = require('fs');
 const path = require('path');
@@ -29,6 +30,20 @@ const TARGET_GROUP_IDS = (process.env.TARGET_GROUP_IDS || '')
 const AUGUSTO_PHONE = (process.env.AUGUSTO_PHONE || '').replace(/[^0-9]/g, '');
 const AUGUSTO_PHONE_JID = AUGUSTO_PHONE ? `${AUGUSTO_PHONE}@s.whatsapp.net` : null;
 const NOTIFY_SECRET = process.env.NOTIFY_SECRET || '';
+
+// Adicionado 2026-12-07 (diagnostico de pareamento): permite subir o nivel de log do
+// Baileys sem precisar editar codigo - so setar BAILEYS_LOG_LEVEL=debug (ou 'trace') nas
+// env vars do Render e reiniciar o servico. Nao expõe credenciais (o Baileys ja redige
+// esses campos no logger internamente), mas e bem mais verboso - recomendado deixar em
+// 'warn' (o padrao) fora de uma sessao de diagnostico ativa.
+const BAILEYS_LOG_LEVEL = process.env.BAILEYS_LOG_LEVEL || 'warn';
+if (BAILEYS_LOG_LEVEL !== 'warn') {
+    console.warn(`[Diagnostico] BAILEYS_LOG_LEVEL=${BAILEYS_LOG_LEVEL} - logs bem mais verbosos que o normal. Volte pra 'warn' depois de diagnosticar.`);
+}
+
+if (!NOTIFY_SECRET) {
+    console.warn('[Seguranca] ⚠️ NOTIFY_SECRET nao configurado! As rotas /notify-approval, /notify-generic e /qr ficam SEM protecao nenhuma enquanto isso - qualquer pessoa com a URL consegue disparar mensagens ou escanear o QR code. Configure a env var NOTIFY_SECRET no Render assim que possivel.');
+}
 
 // Webhook do n8n (self-host) que dispara imediatamente a publicacao de carros
 // aprovados no site/Instagram/Facebook, em vez de esperar o ciclo agendado de 30 min
@@ -89,6 +104,24 @@ const RECONNECT_BASE_MS = 1500;
 const RECONNECT_MAX_MS = 5 * 60 * 1000;
 let tentativasReconexaoSeguidas = 0;
 
+// Adicionado 2026-12-07 (auditoria externa): garante que exista no maximo UM socket ativo
+// e UM temporizador de reconexao pendente por vez. Sem isso, em tese, uma corrida entre o
+// startSock() inicial e uma reconexao agendada (ou duas reconexoes agendadas em sequencia
+// rapida) poderia abrir dois sockets concorrentes disputando a mesma sessao.
+let socketIniciando = false;
+let reconnectTimer = null;
+
+function agendarReconexao(delayMs) {
+    if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+    }
+    reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          startSock().catch((e) => console.error('[WhatsApp] Erro ao reconectar:', e));
+    }, delayMs);
+}
+
 function calcularDelayReconexao() {
     const expo = RECONNECT_BASE_MS * Math.pow(2, tentativasReconexaoSeguidas);
     const comTeto = Math.min(expo, RECONNECT_MAX_MS);
@@ -126,6 +159,13 @@ function registrarFalhaDecrypt() {
 // seguidas, tipicas de sessao corrompida). Um 405/loop de versao de protocolo (ver
 // fetchLatestWaWebVersion abaixo) ou qualquer outro motivo de desconexao NAO passa por
 // aqui e NAO apaga credenciais - so a reconexao progressiva entra em acao nesses casos.
+//
+// Nota 2026-12-07: uma auditoria externa recomendou desabilitar esta exclusao automatica
+// por completo. Optei por NAO desabilitar sem confirmar com o Augusto primeiro, porque
+// essa funcao existe ha mais tempo pra resolver um problema real e distinto (sessao local
+// corrompida, detectada por uma sequencia de erros de decrypt) - ela so dispara depois de
+// 15 falhas em menos de 2 minutos, fora da carencia pos-conexao. Ver conversa com o Augusto
+// antes de remover.
 async function recuperarSessaoCorrompida() {
     try {
           await supabase.from('bot_eventos').insert({
@@ -210,6 +250,20 @@ fs.mkdirSync(AUTH_DIR, { recursive: true });
     console.log(`[Auth] Restaurada sessao salva (${Object.keys(files).length} arquivos).`);
 }
 
+// Adicionado 2026-12-07 (auditoria externa): o Baileys dispara 'creds.update' varias vezes
+// seguidas durante o pareamento (cada etapa do handshake salva um pedaco novo das
+// credenciais). Antes, cada disparo chamava uploadAuthStateToSupabase() direto, e como essa
+// funcao le TODOS os arquivos da pasta e grava num upsert so, duas chamadas concorrentes
+// podiam se sobrepor e uma delas gravar um estado parcial/desatualizado por cima da outra.
+// Essa fila garante que os uploads rodem um de cada vez, na ordem em que foram pedidos.
+let filaUploadAuthState = Promise.resolve();
+function uploadAuthStateToSupabaseSerializado() {
+    filaUploadAuthState = filaUploadAuthState
+    .catch(() => {})
+    .then(() => uploadAuthStateToSupabase());
+    return filaUploadAuthState;
+}
+
 async function uploadAuthStateToSupabase() {
     try {
           if (!fs.existsSync(AUTH_DIR)) return;
@@ -275,6 +329,10 @@ function dispararPublicacaoInstantanea(codigo) {
 // web.whatsapp.com (sw.js) - a mesma versao que o WhatsApp Web oficial usa, sempre em dia.
 // Mantemos fetchLatestBaileysVersion() como fallback só se a busca acima falhar (rede fora,
 // por exemplo), para o processo nao travar sem tentar nada.
+//
+// Nota 2026-12-07 (auditoria externa confirmou funcionando): NAO alterar essa funcao nem
+// trocar de versao do Baileys sem necessidade comprovada - o 405 ja nao aparece mais nos
+// logs desde que essa correcao foi implantada.
 async function resolverVersaoProtocolo() {
     try {
           const resultado = await fetchLatestWaWebVersion({});
@@ -297,24 +355,41 @@ async function resolverVersaoProtocolo() {
 }
 
 async function startSock() {
+    // Adicionado 2026-12-07 (auditoria externa): impede que duas chamadas de startSock()
+    // rodem ao mesmo tempo (ex: uma reconexao agendada disparando antes da anterior
+    // terminar de subir). Enquanto um socket esta sendo criado, qualquer nova chamada e
+    // ignorada - quem precisar de outra tentativa cai no fluxo normal de reconexao via
+    // connection.update/close.
+    if (socketIniciando) {
+          console.log('[WhatsApp] startSock() ja em andamento - ignorando chamada duplicada.');
+          return sockRef;
+    }
+    socketIniciando = true;
+    try {
     await downloadAuthStateFromSupabase();
 
 const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
     const version = await resolverVersaoProtocolo();
 
+// Adicionado 2026-12-07 (diagnostico de pareamento): antes usavamos um identificador de
+// navegador totalmente customizado (['A76 Repasse Agent', 'Chrome', '1.0']). O WhatsApp as
+// vezes rejeita silenciosamente (ou expira sem aviso claro) a vinculacao de um "navegador"
+// que ele nao reconhece como um dos perfis padrao - trocando para Browsers.ubuntu('Chrome'),
+// um perfil padrao e testado da propria biblioteca Baileys, eliminamos essa variavel como
+// possivel causa do "QR refs attempts ended" (408) que estamos vendo.
 const sock = makeWASocket({
     version,
     auth: state,
-    logger: pino({ level: 'warn' }),
+    logger: pino({ level: BAILEYS_LOG_LEVEL }),
     printQRInTerminal: false,
-    browser: ['A76 Repasse Agent', 'Chrome', '1.0'],
+    browser: Browsers.ubuntu('Chrome'),
 });
 
 sockRef = sock;
 
 sock.ev.on('creds.update', async () => {
     await saveCreds();
-    await uploadAuthStateToSupabase();
+    await uploadAuthStateToSupabaseSerializado();
 });
 
 sock.ev.on('connection.update', async (update) => {
@@ -342,6 +417,12 @@ sock.ev.on('connection.update', async (update) => {
 
              if (connection === 'close') {
                    connectionStatus = 'desconectado';
+                   // Adicionado 2026-12-07 (auditoria externa): limpa o QR anterior assim que a
+                   // conexao cai. Antes, se a reconexao demorasse (o backoff progressivo pode
+                   // chegar a varios minutos), a pagina /qr continuava mostrando um QR code ja
+                   // expirado/invalido ate o proximo evento 'qr' chegar - explicando casos onde o
+                   // WhatsApp recusava um QR que parecia valido na tela mas ja tinha morrido.
+                   latestQr = null;
                    const statusCode = lastDisconnect?.error?.output?.statusCode;
                    const motivoDetalhado = lastDisconnect?.error?.message || lastDisconnect?.error?.output?.payload?.message || '(sem detalhe)';
                    const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
@@ -350,7 +431,7 @@ sock.ev.on('connection.update', async (update) => {
                            tentativasReconexaoSeguidas += 1;
                            const delay = calcularDelayReconexao();
                            console.log(`[WhatsApp] Tentativa de reconexao #${tentativasReconexaoSeguidas} em ${Math.round(delay / 1000)}s.`);
-                           setTimeout(() => startSock().catch((e) => console.error('[WhatsApp] Erro ao reconectar:', e)), delay);
+                           agendarReconexao(delay);
                    } else {
                            console.log('[WhatsApp] Deslogado (loggedOut). Apague a sessao salva e escaneie o QR de novo.');
                    }
@@ -369,6 +450,9 @@ sock.ev.on('messages.upsert', async ({ messages, type }) => {
 });
 
 return sock;
+    } finally {
+          socketIniciando = false;
+    }
 }
 
 async function refreshGroupList(sock) {
@@ -460,7 +544,15 @@ async function handleIncomingMessage(sock, msg) {
 
   if (!remoteJid.endsWith('@g.us')) return;
 
-if (TARGET_GROUP_IDS.length > 0 && !TARGET_GROUP_IDS.includes(remoteJid)) return;
+// Adicionado 2026-12-07 (auditoria externa): antes, uma lista TARGET_GROUP_IDS vazia
+// significava "nenhum filtro" e o bot processava e gravava mensagens de QUALQUER grupo em
+// que estivesse. Agora, lista vazia = nenhum grupo autorizado (falha fechada) - evita
+// coletar mensagens de grupos nao intencionais caso a env var seja apagada por engano.
+if (TARGET_GROUP_IDS.length === 0) {
+    console.warn('[Grupos] TARGET_GROUP_IDS vazio - ignorando mensagem de grupo (nenhum grupo autorizado). Configure a env var pra voltar a ler os grupos de repasse.');
+    return;
+}
+if (!TARGET_GROUP_IDS.includes(remoteJid)) return;
 
 const grupoInfo = knownGroups.find((g) => g.id === remoteJid);
     const grupoNome = grupoInfo?.nome || remoteJid;
@@ -510,10 +602,33 @@ app.get('/', (req, res) => {
 });
 
 app.get('/qr-status', (req, res) => {
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.json({ status: connectionStatus, hasQr: !!latestQr, qrAgeMs: latestQr ? Date.now() - latestQrAt : null, tentativasReconexaoSeguidas });
 });
 
+// Adicionado 2026-12-07 (auditoria externa): protege a rota /qr. Enquanto o QR code estiver
+// valido, quem acessa essa URL consegue vincular um novo aparelho na conta do WhatsApp -
+// entao, se NOTIFY_SECRET estiver configurado, agora exige ?key=SECRET (ou o mesmo header
+// x-notify-secret usado nas rotas de notificacao) pra ver a pagina. Se NOTIFY_SECRET nao
+// estiver configurado, a rota continua acessivel sem senha (pra nao travar quem ainda nao
+// configurou essa env var) mas um aviso ja fica nos logs desde o boot.
+function autorizadoParaQr(req) {
+    if (!NOTIFY_SECRET) return true;
+    const chave = req.query.key || req.header('x-notify-secret');
+    return chave === NOTIFY_SECRET;
+}
+
 app.get('/qr', async (req, res) => {
+    // Adicionado 2026-12-07 (diagnostico de pareamento, item 2 do pedido): garante que esta
+    // pagina nunca seja servida de algum cache intermediario (proxy/CDN/navegador) - sem
+    // isso, era possivel em teoria ver um QR code velho mesmo depois dele ja ter expirado e
+    // sido substituido por um novo (latestQr ja e limpo no close/open, isso aqui e so pra
+    // garantir que a resposta HTTP em si tambem nunca fique em cache).
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.set('Pragma', 'no-cache');
+    if (!autorizadoParaQr(req)) {
+          return res.status(401).send('<h2>Nao autorizado</h2><p>Acesse com ?key=SEU_NOTIFY_SECRET</p>');
+    }
     if (connectionStatus === 'conectado') {
           return res.send('<h2>Ja conectado</h2>');
     }
@@ -558,6 +673,37 @@ app.get('/self-jid', (req, res) => {
           selfLidBare,
           augustoPhoneJid: AUGUSTO_PHONE_JID,
     });
+});
+
+// Adicionado 2026-12-07 (diagnostico de pareamento, item 3 do pedido): caminho alternativo
+// ao QR code. Em vez de escanear um codigo, o WhatsApp oferece "Vincular com numero de
+// telefone", onde voce digita um codigo de 8 caracteres gerado aqui. Isso evita qualquer
+// problema especifico do fluxo de QR (camera, expiracao rapida, etc) - se o 408 for algo
+// relacionado so ao QR, pareamento por codigo pode funcionar mesmo assim.
+// So funciona enquanto a sessao ainda nao estiver registrada (antes do primeiro escaneamento
+// bem-sucedido) e exige a mesma NOTIFY_SECRET das outras rotas sensiveis.
+app.post('/pair-code', async (req, res) => {
+    if (NOTIFY_SECRET && req.header('x-notify-secret') !== NOTIFY_SECRET && req.query.key !== NOTIFY_SECRET) {
+          return res.status(401).json({ error: 'nao autorizado' });
+    }
+    if (!sockRef) {
+          return res.status(503).json({ error: 'socket ainda nao inicializado, tente novamente em instantes' });
+    }
+    if (sockRef.authState?.creds?.registered) {
+          return res.status(400).json({ error: 'sessao ja esta registrada/conectada - nao precisa de codigo de pareamento' });
+    }
+    const telefone = (req.body?.telefone || req.query.telefone || '').replace(/\D/g, '');
+    if (!telefone || telefone.length < 10) {
+          return res.status(400).json({ error: 'informe "telefone" com DDI+DDD+numero, só dígitos (ex: 5511999999999)' });
+    }
+    try {
+          const code = await sockRef.requestPairingCode(telefone);
+          console.log(`[Pareamento] Codigo gerado para ${telefone}: ${code}`);
+          return res.json({ ok: true, telefone, code });
+    } catch (e) {
+          console.error('[Pareamento] Erro ao gerar codigo:', e.message);
+          return res.status(500).json({ error: 'falha ao gerar codigo de pareamento: ' + e.message });
+    }
 });
 
 app.post('/notify-approval', async (req, res) => {
