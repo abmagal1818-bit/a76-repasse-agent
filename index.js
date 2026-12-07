@@ -604,7 +604,28 @@ sock.ev.on('connection.update', async (update) => {
 });
 
 sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
+    if (type !== 'notify') {
+          // Baileys as vezes entrega mensagens realmente novas com type !== 'notify'
+          // (por exemplo 'append') logo apos uma reconexao/resync de sessao - se a
+          // gente simplesmente ignorar tudo que nao for 'notify', mensagens novas de
+          // grupo e respostas de aprovacao do proprio numero podem ser descartadas em
+          // silencio exatamente nas janelas de instabilidade (exatamente o padrao do
+          // "furo" relatado). Para nao reprocessar um dump inteiro de historico antigo
+          // num resync, so aceitamos esse tipo alternativo quando a mensagem em si e
+          // recente (ultimos 2 minutos) - mensagens de verdade novas, mensagens de
+          // historico antigo continuam sendo ignoradas.
+          const DOIS_MINUTOS_S = 2 * 60;
+          const agora = Math.floor(Date.now() / 1000);
+          const temMensagemRecente = messages.some((m) => {
+                const ts = Number(m.messageTimestamp) || 0;
+                return ts > 0 && agora - ts <= DOIS_MINUTOS_S;
+          });
+          if (!temMensagemRecente) {
+                console.log(`[Mensagem] Upsert type="${type}" ignorado (${messages.length} msg(ns), nenhuma recente - provavelmente resync de historico antigo).`);
+                return;
+          }
+          console.log(`[Mensagem] Recebido upsert com type="${type}" contendo mensagem(ns) recente(s) - processando mesmo assim (nao descartando como historico antigo).`);
+    }
     for (const msg of messages) {
           try {
                   await handleIncomingMessage(sock, msg);
