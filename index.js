@@ -852,6 +852,26 @@ function parseAprovacao(texto) {
     return { codigo, valor };
 }
 
+function parseExclusao(texto) {
+    const match = String(texto || '').trim().match(/^(?:A76-)?(\d{4})\s+(?:D|DEL)$/i);
+    return match ? { codigo: 'A76-' + match[1] } : null;
+}
+
+async function handleExclusao(sock, parsed) {
+    const { data, error } = await supabaseSite.from('veiculos')
+        .delete().eq('codigo', parsed.codigo).eq('status', 'preparacao')
+        .eq('publicado', false).select('codigo');
+    if (error) {
+        console.error('[Exclusao] Falha:', error.message);
+        await enviarComConfirmacao(sock, selfTargetJid, { text: 'Nao consegui excluir ' + parsed.codigo + '. Tente novamente.' }, 'Exclusao-Erro');
+        return;
+    }
+    const resposta = data?.length === 1
+        ? 'Veiculo ' + parsed.codigo + ' excluido com sucesso.'
+        : 'Nenhum rascunho nao publicado encontrado para ' + parsed.codigo + '.';
+    await enviarComConfirmacao(sock, selfTargetJid, { text: resposta }, 'Exclusao-Resultado');
+}
+
 async function handleAprovacaoPreco(sock, texto) {
     const parsed = parseAprovacao(texto);
     if (!parsed) return false;
@@ -912,6 +932,8 @@ async function handleIncomingMessage(sock, msg) {
 
   if (isSelfChat) {
         const texto = extractText(msg);
+        const exclusao = msg.key.fromMe ? parseExclusao(texto) : null;
+        if (exclusao) { await handleExclusao(sock, exclusao); return; }
         if (msg.key.fromMe && parseAprovacao(texto)) {
             console.log('[Aprovacao] Comando autorizado recebido: ' + parseAprovacao(texto).codigo);
             await handleAprovacaoPreco(sock, texto);
@@ -1087,6 +1109,7 @@ app.post('/notify-approval', async (req, res) => {
                  fotos_count != null ? `Fotos: ${fotos_count}` : null,
                  '',
                  `Pra aprovar, responda com: ${codigo} VALOR`,
+                 `Pra excluir, responda com: ${codigo} D`,
                  `Ex: ${codigo} 139990`,
                ].filter(Boolean);
 
