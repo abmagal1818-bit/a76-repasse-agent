@@ -19,6 +19,9 @@ const {
     criarAgendadorDebounced,
     calcularEsperaSeguraDeFlush,
     decidirAposErroDeInicializacao,
+    criarRastreadorDeEscritasPendentes,
+    tempoRestanteAte,
+    criarGravadorDeChavesComPersistencia,
 } = require('./lib/estabilidade');
 
 const PORT = process.env.PORT || 10000;
@@ -239,6 +242,23 @@ const agendadorPersistencia = criarAgendadorDebounced({
     },
 });
 
+// claude-estabilidade-whatsapp (revisao 2026-12-08, a pedido do ChatGPT): o
+// rastreador abaixo resolve uma falha que passou despercebida na primeira
+// versao do override de state.keys.set - setKeysOriginal(data) (a escrita
+// local de verdade, dentro de useMultiFileAuthState) e ASSINCRONA de verdade
+// (grava arquivo em disco via fs.promises.writeFile e so resolve quando
+// termina), mas a chamada a agendadorPersistencia.agendar() acontecia na
+// mesma hora em que setKeysOriginal era chamada, SEM esperar essa escrita
+// local terminar. Na pratica, sob rajada, isso cria uma janela em que o
+// backup pro Supabase (que le o disco com fs.readFileSync, de forma
+// sincrona) pode disparar antes que a ultima escrita local tenha de fato
+// terminado de gravar - gerando um backup com o diretorio de auth num
+// estado inconsistente/parcial, que e exatamente o tipo de descompasso que
+// causa Bad MAC depois de um restart. O rastreador deixa o SIGTERM esperar,
+// de forma explicita e testavel, que TODAS as escritas locais em andamento
+// terminem antes de forcar o flush do backup. Ver lib/estabilidade.js.
+const rastreadorEscritasLocais = criarRastreadorDeEscritasPendentes();
+
 process.on('SIGTERM', async () => {
     encerrandoProcesso = true;
     if (reconnectTimer) clearTimeout(reconnectTimer);
@@ -257,25 +277,37 @@ process.on('SIGTERM', async () => {
         console.error('[WhatsApp] Falha ao encerrar socket (seguindo com o encerramento mesmo assim):', e.message);
     }
 
-    // claude-estabilidade-whatsapp: forca o flush de qualquer gravacao de
-    // chave Signal ainda presa no debounce - nao faz sentido esperar o
-    // debounce normal quando o processo ja esta de saida.
-    agendadorPersistencia.flushImediato();
-
-    // claude-estabilidade-whatsapp: espera as gravacoes pendentes (debounce +
-    // creds.update + upload em andamento) terminarem de verdade, em vez de
-    // sair na hora e deixar uma gravacao pela metade (ou nem sequer disparada,
-    // por causa do antigo guard de encerrandoProcesso dentro de
-    // uploadAuthStateToSupabase/salvarCredenciaisSerializado). O tempo de
-    // espera nunca ultrapassa o que ainda resta do lease (com margem de
-    // seguranca) nem um teto absoluto, pra nao travar o shutdown do Render.
-    const esperaMs = calcularEsperaSeguraDeFlush({
+    // claude-estabilidade-whatsapp (revisao 2026-12-08): prazo absoluto unico
+    // pro encerramento inteiro (escritas locais + flush do backup + upload),
+    // calculado UMA vez, respeitando tanto o tempo que resta do lease quanto
+    // o teto absoluto. As duas esperas abaixo (escritas locais e upload)
+    // dividem esse MESMO prazo em vez de cada uma ganhar seu proprio teto
+    // cheio - o que poderia, somadas, estourar a validade do lease.
+    const prazoFinal = Date.now() + calcularEsperaSeguraDeFlush({
         leaseDeadlineMs: leaseDeadlineLocal,
         agora: Date.now(),
     });
+
+    // 1) Espera as escritas locais (state.keys.set) que ja estavam em
+    // andamento terminarem - sem isso, o flush abaixo poderia disparar o
+    // backup enquanto o diretorio de auth ainda esta sendo escrito,
+    // persistindo um estado parcial/inconsistente.
+    await Promise.race([
+        rastreadorEscritasLocais.aguardarTodas(),
+        new Promise((r) => setTimeout(r, tempoRestanteAte({ prazoMs: prazoFinal, agora: Date.now() }))),
+    ]);
+
+    // 2) So agora forca o disparo do backup pendente (debounce) - o
+    // diretorio de auth em disco ja reflete todas as escritas que estavam
+    // em andamento quando o SIGTERM chegou (ou o prazo acima se esgotou).
+    agendadorPersistencia.flushImediato();
+
+    // 3) Espera o upload pro Supabase (debounce recem-disparado + qualquer
+    // upload que ja estivesse em andamento) terminar, dentro do que resta
+    // do mesmo prazo calculado acima.
     await Promise.race([
         filaUploadAuthState.catch(() => {}),
-        new Promise((r) => setTimeout(r, esperaMs)),
+        new Promise((r) => setTimeout(r, tempoRestanteAte({ prazoMs: prazoFinal, agora: Date.now() }))),
     ]);
 
     // Nao liberar o lock antecipadamente: o lease expira sozinho apos o
@@ -626,15 +658,23 @@ authRestauradoNesteProcesso = true;
 
 const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
     const setKeysOriginal = state.keys.set.bind(state.keys);
-    // claude-estabilidade-whatsapp: a escrita local (setKeysOriginal) continua
-    // acontecendo na hora, sincrona/imediata como o Baileys espera - so o
-    // envio pro Supabase e que agora passa pelo debounce (agendar(), nao
-    // bloqueante). Ver o comentario em cima de agendadorPersistencia.
-    state.keys.set = (data) => {
-        const resultado = setKeysOriginal(data);
-        agendadorPersistencia.agendar();
-        return resultado;
-    };
+    // claude-estabilidade-whatsapp (revisao 2026-12-08): so agenda o backup
+    // DEPOIS que a escrita local (setKeysOriginal, que e assincrona de
+    // verdade dentro do useMultiFileAuthState do Baileys) confirma ter
+    // terminado - nunca antes, e nunca se essa escrita falhar (nesse caso
+    // so loga o erro, sem agendar backup nenhum, pra nao persistir um
+    // estado incompleto/desatualizado). O retorno continua sendo a mesma
+    // promise da escrita local, entao o Baileys continua esperando
+    // exatamente o que ja esperava antes. Ver criarGravadorDeChavesComPersistencia
+    // em lib/estabilidade.js para a logica isolada e testada.
+    state.keys.set = criarGravadorDeChavesComPersistencia({
+        setKeysOriginal,
+        agendadorPersistencia,
+        rastreador: rastreadorEscritasLocais,
+        aoFalhar: (e) => {
+            console.error('[Auth] Escrita local de chaves Signal falhou - NAO vou agendar backup pra nao persistir um estado incompleto/desatualizado:', e.message);
+        },
+    });
     const version = await resolverVersaoProtocolo();
     if (!temosLockDeSessao || encerrandoProcesso) throw new Error('Sessao sem lock exclusivo');
 
