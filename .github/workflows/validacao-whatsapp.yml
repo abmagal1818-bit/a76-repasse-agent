@@ -1,7 +1,7 @@
 name: Validacao WhatsApp
 on:
   push:
-    branches: [reconstrucao-whatsapp]
+    branches: [reconstrucao-whatsapp, fix-baileys-retry]
   workflow_dispatch:
 permissions:
   contents: read
