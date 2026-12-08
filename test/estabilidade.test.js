@@ -272,3 +272,19 @@ test('criarGravadorDeChavesComPersistencia: o retorno continua sendo a mesma pro
     const resultado = await setKeys({});
     assert.equal(resultado, valorResolvido, 'quem chama set() precisa continuar recebendo o que a escrita local resolveu');
 });
+
+test('duas escritas simultaneas: agenda somente apos a ultima', async () => {
+    const resolvers = [];
+    let backups = 0;
+    const setKeys = criarGravadorDeChavesComPersistencia({
+        setKeysOriginal: () => new Promise(r => resolvers.push(r)),
+        agendadorPersistencia: { agendar() { backups++; } },
+        rastreador: criarRastreadorDeEscritasPendentes(),
+    });
+    const a = setKeys({a: 1});
+    const b = setKeys({b: 2});
+    resolvers[0](); await a;
+    assert.equal(backups, 0);
+    resolvers[1](); await b;
+    assert.equal(backups, 1);
+});
