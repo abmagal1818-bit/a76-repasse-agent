@@ -7,6 +7,9 @@ const {
     criarAgendadorDebounced,
     calcularEsperaSeguraDeFlush,
     decidirAposErroDeInicializacao,
+    criarRastreadorDeEscritasPendentes,
+    tempoRestanteAte,
+    criarGravadorDeChavesComPersistencia,
 } = require('../lib/estabilidade');
 
 test('criarAgendadorDebounced: nao dispara antes do debounce e dispara uma vez apos', async () => {
@@ -135,4 +138,137 @@ test('decidirAposErroDeInicializacao: tenta de novo quando o processo NAO esta e
 test('decidirAposErroDeInicializacao: nao tenta de novo se ja estamos em encerramento controlado (SIGTERM)', () => {
     const decisao = decidirAposErroDeInicializacao({ encerrandoProcesso: true });
     assert.equal(decisao.deveTentarNovamente, false);
+});
+
+test('criarRastreadorDeEscritasPendentes: registrar rastreia uma escrita em andamento e remove ao resolver', async () => {
+    const rastreador = criarRastreadorDeEscritasPendentes();
+    let resolver;
+    const escrita = new Promise((r) => { resolver = r; });
+
+    rastreador.registrar(escrita);
+    assert.equal(rastreador.quantidadePendente(), 1, 'deveria contar a escrita como pendente logo apos registrar');
+
+    resolver();
+    await escrita;
+    await Promise.resolve(); // da um tick pro .then interno de limpeza rodar
+    assert.equal(rastreador.quantidadePendente(), 0, 'deveria remover a escrita apos ela resolver');
+});
+
+test('criarRastreadorDeEscritasPendentes: aguardarTodas espera TODAS as escritas pendentes, mesmo que uma falhe', async () => {
+    const rastreador = criarRastreadorDeEscritasPendentes();
+    let resolverA;
+    let rejeitarB;
+    const escritaA = new Promise((r) => { resolverA = r; });
+    const escritaB = new Promise((_, rej) => { rejeitarB = rej; });
+
+    rastreador.registrar(escritaA);
+    rastreador.registrar(escritaB.catch(() => {})); // quem registra normalmente trata o proprio erro
+
+    let terminou = false;
+    const esperar = rastreador.aguardarTodas().then(() => { terminou = true; });
+
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(terminou, false, 'nao deveria terminar enquanto ainda ha escrita pendente');
+
+    resolverA();
+    rejeitarB(new Error('falha simulada de escrita'));
+    await esperar;
+    assert.equal(terminou, true, 'deveria terminar depois que as duas escritas se resolverem (uma delas com erro)');
+});
+
+test('criarRastreadorDeEscritasPendentes: aguardarTodas resolve na hora quando nao ha nada pendente', async () => {
+    const rastreador = criarRastreadorDeEscritasPendentes();
+    const resultado = await rastreador.aguardarTodas();
+    assert.deepEqual(resultado, []);
+});
+
+test('tempoRestanteAte: retorna o tempo restante ate o prazo', () => {
+    assert.equal(tempoRestanteAte({ prazoMs: 10_000, agora: 7_000 }), 3_000);
+});
+
+test('tempoRestanteAte: nunca retorna negativo quando o prazo ja passou', () => {
+    assert.equal(tempoRestanteAte({ prazoMs: 10_000, agora: 15_000 }), 0);
+});
+
+test('criarGravadorDeChavesComPersistencia: agenda o backup somente APOS a escrita local confirmar sucesso (corrige o achado do ChatGPT)', async () => {
+    const eventos = [];
+    let resolverEscrita;
+    const escritaOriginal = () => new Promise((r) => {
+        resolverEscrita = () => { eventos.push('escrita-resolvida'); r(); };
+    });
+
+    const agendadorFake = { agendar() { eventos.push('agendou-backup'); } };
+    const rastreador = criarRastreadorDeEscritasPendentes();
+    const setKeys = criarGravadorDeChavesComPersistencia({
+        setKeysOriginal: escritaOriginal,
+        agendadorPersistencia: agendadorFake,
+        rastreador,
+    });
+
+    const resultado = setKeys({ foo: 'bar' });
+    assert.deepEqual(eventos, [], 'nao deveria ter agendado nada enquanto a escrita local ainda esta em andamento');
+
+    resolverEscrita();
+    await resultado;
+    await Promise.resolve();
+
+    assert.deepEqual(eventos, ['escrita-resolvida', 'agendou-backup'], 'o backup so pode ser agendado DEPOIS que a escrita local resolver, nessa ordem');
+});
+
+test('criarGravadorDeChavesComPersistencia: NAO agenda backup se a escrita local falhar, e avisa via aoFalhar', async () => {
+    let chamouAgendar = false;
+    const erroSimulado = new Error('disco cheio');
+    const escritaOriginal = () => Promise.reject(erroSimulado);
+    const agendadorFake = { agendar() { chamouAgendar = true; } };
+    const rastreador = criarRastreadorDeEscritasPendentes();
+    let erroRecebido = null;
+
+    const setKeys = criarGravadorDeChavesComPersistencia({
+        setKeysOriginal: escritaOriginal,
+        agendadorPersistencia: agendadorFake,
+        rastreador,
+        aoFalhar: (e) => { erroRecebido = e; },
+    });
+
+    const resultado = setKeys({});
+    await assert.rejects(resultado, /disco cheio/);
+    await Promise.resolve();
+
+    assert.equal(chamouAgendar, false, 'nao deveria agendar backup se a escrita local falhou');
+    assert.equal(erroRecebido, erroSimulado);
+});
+
+test('criarGravadorDeChavesComPersistencia: a escrita fica visivel no rastreador enquanto esta em andamento (base do SIGTERM esperar por ela)', async () => {
+    let resolverEscrita;
+    const escritaOriginal = () => new Promise((r) => { resolverEscrita = r; });
+    const agendadorFake = { agendar() {} };
+    const rastreador = criarRastreadorDeEscritasPendentes();
+    const setKeys = criarGravadorDeChavesComPersistencia({
+        setKeysOriginal: escritaOriginal,
+        agendadorPersistencia: agendadorFake,
+        rastreador,
+    });
+
+    const resultado = setKeys({});
+    assert.equal(rastreador.quantidadePendente(), 1, 'deveria estar registrada como pendente enquanto a escrita local nao termina');
+
+    resolverEscrita();
+    await resultado;
+    await Promise.resolve();
+    assert.equal(rastreador.quantidadePendente(), 0, 'deveria sair do rastreador apos a escrita terminar');
+});
+
+test('criarGravadorDeChavesComPersistencia: o retorno continua sendo a mesma promise que o Baileys espera (contrato preservado)', async () => {
+    const valorResolvido = { ok: true };
+    const escritaOriginal = () => Promise.resolve(valorResolvido);
+    const agendadorFake = { agendar() {} };
+    const rastreador = criarRastreadorDeEscritasPendentes();
+    const setKeys = criarGravadorDeChavesComPersistencia({
+        setKeysOriginal: escritaOriginal,
+        agendadorPersistencia: agendadorFake,
+        rastreador,
+    });
+
+    const resultado = await setKeys({});
+    assert.equal(resultado, valorResolvido, 'quem chama set() precisa continuar recebendo o que a escrita local resolveu');
 });
