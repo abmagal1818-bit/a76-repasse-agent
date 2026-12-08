@@ -300,7 +300,9 @@ process.on('SIGTERM', async () => {
     // 2) So agora forca o disparo do backup pendente (debounce) - o
     // diretorio de auth em disco ja reflete todas as escritas que estavam
     // em andamento quando o SIGTERM chegou (ou o prazo acima se esgotou).
-    agendadorPersistencia.flushImediato();
+    if (Date.now() < prazoFinal && rastreadorEscritasLocais.quantidadePendente() === 0) {
+        agendadorPersistencia.flushImediato();
+    }
 
     // 3) Espera o upload pro Supabase (debounce recem-disparado + qualquer
     // upload que ja estivesse em andamento) terminar, dentro do que resta
@@ -520,7 +522,11 @@ async function uploadAuthStateToSupabase(tentativa = 1) {
     try {
           // claude-estabilidade-whatsapp: mesmo raciocinio do guard acima -
           // so o lock importa, nao o encerrandoProcesso.
-          if (!temosLockDeSessao) throw new Error('Backup sem lock exclusivo');
+          if (!temosLockDeSessao || Date.now() >= leaseDeadlineLocal) throw new Error('Backup sem lock exclusivo valido');
+          while (rastreadorEscritasLocais.quantidadePendente() > 0) {
+              await rastreadorEscritasLocais.aguardarTodas();
+              if (!temosLockDeSessao || Date.now() >= leaseDeadlineLocal) throw new Error('Backup sem lock exclusivo valido');
+          }
           if (!fs.existsSync(AUTH_DIR)) return;
           const filenames = fs.readdirSync(AUTH_DIR);
           const files = {};
