@@ -479,8 +479,11 @@ function ehJidDoAugusto(jid) {
 
 function dispararPublicacaoInstantanea(codigo) {
     if (!N8N_PUBLICAR_WEBHOOK_URL) return;
-    fetch(N8N_PUBLICAR_WEBHOOK_URL, { method: 'POST' })
-    .then(() => console.log(`[Publicacao] Webhook instantaneo disparado para ${codigo}.`))
+    fetch(N8N_PUBLICAR_WEBHOOK_URL, { method: 'POST', signal: AbortSignal.timeout(15000) })
+    .then((response) => {
+        if (!response.ok) throw new Error(`Webhook HTTP ${response.status}`);
+        console.log(`[Publicacao] Webhook instantaneo aceito (HTTP ${response.status}) para ${codigo}.`);
+    })
     .catch((e) => console.error(`[Publicacao] Falha ao disparar webhook instantaneo para ${codigo} (vai cair no ciclo de 30 min mesmo assim):`, e.message));
 }
 
