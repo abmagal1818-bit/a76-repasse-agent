@@ -15,6 +15,14 @@ const {
 } = require('@whiskeysockets/baileys');
 const fs = require('fs');
 const path = require('path');
+const {
+    criarAgendadorDebounced,
+    calcularEsperaSeguraDeFlush,
+    decidirAposErroDeInicializacao,
+    criarRastreadorDeEscritasPendentes,
+    tempoRestanteAte,
+    criarGravadorDeChavesComPersistencia,
+} = require('./lib/estabilidade');
 
 const PORT = process.env.PORT || 10000;
 const AUTH_DIR = path.join(__dirname, 'auth_info');
@@ -116,6 +124,13 @@ const LOCK_ESPERA_MAXIMA_MS = 90000;
 let lockHeartbeatTimer = null;
 let temosLockDeSessao = false;
 let encerrandoProcesso = false;
+// claude-estabilidade-whatsapp: horario (epoch ms) em que o lease local e
+// considerado vencido, com a mesma margem de seguranca de 3s que o heartbeat
+// ja usava internamente. Exposto no nivel do modulo (em vez de preso dentro
+// do closure de iniciarHeartbeatDoLock) pra que o encerramento seguro (SIGTERM)
+// saiba quanto tempo ainda resta pra esperar gravacoes pendentes sem
+// ultrapassar a validade do lease.
+let leaseDeadlineLocal = 0;
 
 async function tentarAdquirirLockDeSessao() {
     const { data, error } = await supabase
@@ -135,7 +150,7 @@ function iniciarHeartbeatDoLock() {
     if (lockHeartbeatTimer) clearInterval(lockHeartbeatTimer);
     let renovando = false;
     let ultimaRenovacao = Date.now();
-    let prazoLocal = Date.now() + LOCK_LEASE_MS - 3000;
+    leaseDeadlineLocal = Date.now() + LOCK_LEASE_MS - 3000;
     const parar = () => {
         temosLockDeSessao = false;
         encerrandoProcesso = true;
@@ -143,7 +158,7 @@ function iniciarHeartbeatDoLock() {
         process.exit(1);
     };
     lockHeartbeatTimer = setInterval(async () => {
-        if (Date.now() >= prazoLocal) return parar();
+        if (Date.now() >= leaseDeadlineLocal) return parar();
         if (renovando || encerrandoProcesso || Date.now() - ultimaRenovacao < LOCK_HEARTBEAT_MS) return;
         renovando = true;
         try {
@@ -152,8 +167,8 @@ function iniciarHeartbeatDoLock() {
                 .update({ lease_expires_at: new Date(inicio + LOCK_LEASE_MS).toISOString() })
                 .eq('id', LOCK_ID).eq('instance_id', INSTANCE_ID)
                 .gt('lease_expires_at', new Date(inicio).toISOString()).select('id');
-            if (error || !data?.length || Date.now() >= prazoLocal) return parar();
-            prazoLocal = inicio + LOCK_LEASE_MS - 3000;
+            if (error || !data?.length || Date.now() >= leaseDeadlineLocal) return parar();
+            leaseDeadlineLocal = inicio + LOCK_LEASE_MS - 3000;
             ultimaRenovacao = inicio;
         } catch (e) {
             parar();
@@ -187,6 +202,7 @@ async function liberarLockDeSessao(motivo) {
     }
     if (!temosLockDeSessao) return;
     temosLockDeSessao = false;
+    leaseDeadlineLocal = 0;
     try {
           await supabase
           .from('whatsapp_session_lock')
@@ -199,25 +215,119 @@ async function liberarLockDeSessao(motivo) {
     }
 }
 
+// claude-estabilidade-whatsapp: persistencia das chaves Signal (state.keys.set)
+// agora passa por um debounce em vez de disparar um re-upload completo e
+// SINCRONO do diretorio de auth a cada chamada. Antes, como o Baileys aguarda
+// o retorno de keys.set() pra prosseguir, cada chave alterada (o que acontece
+// a cada mensagem processada, nao so em creds.update) serializava o proprio
+// processamento de mensagens atras de uma rodada de rede pro Supabase. Sob
+// rajada (varios grupos postando ao mesmo tempo), isso tanto atrasava o bot
+// quanto arriscava deixar o estado persistido defasado em relacao ao disco -
+// e e exatamente esse tipo de defasagem que causa Bad MAC apos um restart
+// (a sessao reiniciada usa chaves mais antigas do que as que a outra ponta ja
+// considera consumidas). Ver lib/estabilidade.js para a logica e os testes.
+const PERSISTENCIA_DEBOUNCE_MS = 1000;
+const agendadorPersistencia = criarAgendadorDebounced({
+    debounceMs: PERSISTENCIA_DEBOUNCE_MS,
+    aoDisparar: () => {
+        filaUploadAuthState = filaUploadAuthState
+            .catch(() => {})
+            .then(() => {
+                if (!temosLockDeSessao) return undefined;
+                return uploadAuthStateToSupabase();
+            })
+            .catch((e) => {
+                console.error('[Auth] Falha ao persistir chaves Signal (debounce) - vai tentar de novo na proxima chave alterada ou no proximo encerramento:', e.message);
+            });
+    },
+});
+
+// claude-estabilidade-whatsapp (revisao 2026-12-08, a pedido do ChatGPT): o
+// rastreador abaixo resolve uma falha que passou despercebida na primeira
+// versao do override de state.keys.set - setKeysOriginal(data) (a escrita
+// local de verdade, dentro de useMultiFileAuthState) e ASSINCRONA de verdade
+// (grava arquivo em disco via fs.promises.writeFile e so resolve quando
+// termina), mas a chamada a agendadorPersistencia.agendar() acontecia na
+// mesma hora em que setKeysOriginal era chamada, SEM esperar essa escrita
+// local terminar. Na pratica, sob rajada, isso cria uma janela em que o
+// backup pro Supabase (que le o disco com fs.readFileSync, de forma
+// sincrona) pode disparar antes que a ultima escrita local tenha de fato
+// terminado de gravar - gerando um backup com o diretorio de auth num
+// estado inconsistente/parcial, que e exatamente o tipo de descompasso que
+// causa Bad MAC depois de um restart. O rastreador deixa o SIGTERM esperar,
+// de forma explicita e testavel, que TODAS as escritas locais em andamento
+// terminem antes de forcar o flush do backup. Ver lib/estabilidade.js.
+const rastreadorEscritasLocais = criarRastreadorDeEscritasPendentes();
+
 process.on('SIGTERM', async () => {
-    console.log('[Processo] SIGTERM recebido (provavelmente o Render trocando para uma instancia nova durante um deploy) - liberando o lock de sessao imediatamente para acelerar a troca, em vez de deixar a instancia nova esperar o lease expirar.');
     encerrandoProcesso = true;
-    if (reconnectTimer) {
-          clearTimeout(reconnectTimer);
-          reconnectTimer = null;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    const anterior = sockRef;
+    sockRef = null;
+    try {
+        anterior?.end(new Error('Encerramento controlado'));
+    } catch (e) {
+        // claude-estabilidade-whatsapp: um erro aqui (por exemplo, o socket ja
+        // estar fechado) nao e motivo pra abortar o encerramento controlado
+        // com exit(1) direto - isso pulava a etapa de esperar as gravacoes
+        // pendentes terminarem (ver abaixo), que e justamente o que esta
+        // tarefa pede pra garantir. Loga e segue o fluxo normal de
+        // encerramento mesmo assim.
+        console.error('[WhatsApp] Falha ao encerrar socket (seguindo com o encerramento mesmo assim):', e.message);
     }
-    await liberarLockDeSessao('SIGTERM');
+
+    // claude-estabilidade-whatsapp (revisao 2026-12-08): prazo absoluto unico
+    // pro encerramento inteiro (escritas locais + flush do backup + upload),
+    // calculado UMA vez, respeitando tanto o tempo que resta do lease quanto
+    // o teto absoluto. As duas esperas abaixo (escritas locais e upload)
+    // dividem esse MESMO prazo em vez de cada uma ganhar seu proprio teto
+    // cheio - o que poderia, somadas, estourar a validade do lease.
+    const prazoFinal = Date.now() + calcularEsperaSeguraDeFlush({
+        leaseDeadlineMs: leaseDeadlineLocal,
+        agora: Date.now(),
+    });
+
+    // 1) Espera as escritas locais (state.keys.set) que ja estavam em
+    // andamento terminarem - sem isso, o flush abaixo poderia disparar o
+    // backup enquanto o diretorio de auth ainda esta sendo escrito,
+    // persistindo um estado parcial/inconsistente.
+    await Promise.race([
+        rastreadorEscritasLocais.aguardarTodas(),
+        new Promise((r) => setTimeout(r, tempoRestanteAte({ prazoMs: prazoFinal, agora: Date.now() }))),
+    ]);
+
+    // 2) So agora forca o disparo do backup pendente (debounce) - o
+    // diretorio de auth em disco ja reflete todas as escritas que estavam
+    // em andamento quando o SIGTERM chegou (ou o prazo acima se esgotou).
+    if (Date.now() < prazoFinal && rastreadorEscritasLocais.quantidadePendente() === 0) {
+        agendadorPersistencia.flushImediato();
+    }
+
+    // 3) Espera o upload pro Supabase (debounce recem-disparado + qualquer
+    // upload que ja estivesse em andamento) terminar, dentro do que resta
+    // do mesmo prazo calculado acima.
+    await Promise.race([
+        filaUploadAuthState.catch(() => {}),
+        new Promise((r) => setTimeout(r, tempoRestanteAte({ prazoMs: prazoFinal, agora: Date.now() }))),
+    ]);
+
+    // Nao liberar o lock antecipadamente: o lease expira sozinho apos o
+    // processo sair. Isso evita sobreposicao durante o handover do Render
+    // (decisao da fase 2, preservada aqui).
     process.exit(0);
 });
 
 function agendarReconexao(delayMs) {
-    if (reconnectTimer) {
-          clearTimeout(reconnectTimer);
-          reconnectTimer = null;
-    }
+    if (encerrandoProcesso || !temosLockDeSessao) return;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(() => {
-          reconnectTimer = null;
-          startSock().catch((e) => console.error('[WhatsApp] Erro ao reconectar:', e));
+        reconnectTimer = null;
+        if (encerrandoProcesso || !temosLockDeSessao) return;
+        startSock().catch((e) => {
+            console.error('[WhatsApp] Erro ao reconectar:', e.message);
+            agendarReconexao(calcularDelayReconexao());
+        });
     }, delayMs);
 }
 
@@ -391,7 +501,18 @@ function uploadAuthStateToSupabaseSerializado() {
 function salvarCredenciaisSerializado(saveCredsFn) {
     filaUploadAuthState = filaUploadAuthState
     .catch(() => {})
-    .then(() => saveCredsFn())
+    .then(() => {
+        // claude-estabilidade-whatsapp: o guard aqui e so sobre deter o lock
+        // exclusivo (nunca persistir sem exclusividade garantida) - NAO sobre
+        // estar ou nao em encerramento controlado. Uma gravacao que ja estava
+        // na fila quando o SIGTERM chegou precisa poder terminar (e o proprio
+        // SIGTERM agora espera essa fila terminar, dentro do tempo que o
+        // lease ainda permite) - abortar aqui so porque encerrandoProcesso
+        // ficou true e exatamente o bug que fazia a ultima alteracao de
+        // sessao se perder num restart.
+        if (!temosLockDeSessao) throw new Error('Persistencia sem lock exclusivo');
+        return saveCredsFn();
+    })
     .then(() => uploadAuthStateToSupabase());
     return filaUploadAuthState;
 }
@@ -399,6 +520,13 @@ function salvarCredenciaisSerializado(saveCredsFn) {
 let ultimaPersistenciaFalhouEm = null;
 async function uploadAuthStateToSupabase(tentativa = 1) {
     try {
+          // claude-estabilidade-whatsapp: mesmo raciocinio do guard acima -
+          // so o lock importa, nao o encerrandoProcesso.
+          if (!temosLockDeSessao || Date.now() >= leaseDeadlineLocal) throw new Error('Backup sem lock exclusivo valido');
+          while (rastreadorEscritasLocais.quantidadePendente() > 0) {
+              await rastreadorEscritasLocais.aguardarTodas();
+              if (!temosLockDeSessao || Date.now() >= leaseDeadlineLocal) throw new Error('Backup sem lock exclusivo valido');
+          }
           if (!fs.existsSync(AUTH_DIR)) return;
           const filenames = fs.readdirSync(AUTH_DIR);
           const files = {};
@@ -469,8 +597,11 @@ function ehJidDoAugusto(jid) {
 
 function dispararPublicacaoInstantanea(codigo) {
     if (!N8N_PUBLICAR_WEBHOOK_URL) return;
-    fetch(N8N_PUBLICAR_WEBHOOK_URL, { method: 'POST' })
-    .then(() => console.log(`[Publicacao] Webhook instantaneo disparado para ${codigo}.`))
+    fetch(N8N_PUBLICAR_WEBHOOK_URL, { method: 'POST', signal: AbortSignal.timeout(15000) })
+    .then((response) => {
+        if (!response.ok) throw new Error(`Webhook HTTP ${response.status}`);
+        console.log(`[Publicacao] Webhook instantaneo aceito (HTTP ${response.status}) para ${codigo}.`);
+    })
     .catch((e) => console.error(`[Publicacao] Falha ao disparar webhook instantaneo para ${codigo} (vai cair no ciclo de 30 min mesmo assim):`, e.message));
 }
 
@@ -495,6 +626,7 @@ async function resolverVersaoProtocolo() {
     }
 }
 
+let authRestauradoNesteProcesso = false;
 async function startSock() {
     if (socketIniciando) {
           console.log('[WhatsApp] startSock() ja em andamento - ignorando chamada duplicada.');
@@ -509,7 +641,8 @@ async function startSock() {
     if (!temosLockDeSessao) {
           await adquirirLockDeSessaoComEspera();
     }
-    let estadoAuth = await downloadAuthStateFromSupabase();
+    if (!authRestauradoNesteProcesso) {
+let estadoAuth = await downloadAuthStateFromSupabase();
     let esperaRetentativaMs = 5000;
     while (!estadoAuth.ok) {
           connectionStatus = 'verificando_sessao';
@@ -524,7 +657,30 @@ async function startSock() {
           console.log('[Auth] Confirmado: nao ha sessao salva ainda (ausencia real de credenciais) - prosseguindo para gerar QR/pareamento novo, normalmente.');
     }
 
+authRestauradoNesteProcesso = true;
+    } else {
+        await filaUploadAuthState;
+    }
+
 const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    const setKeysOriginal = state.keys.set.bind(state.keys);
+    // claude-estabilidade-whatsapp (revisao 2026-12-08): so agenda o backup
+    // DEPOIS que a escrita local (setKeysOriginal, que e assincrona de
+    // verdade dentro do useMultiFileAuthState do Baileys) confirma ter
+    // terminado - nunca antes, e nunca se essa escrita falhar (nesse caso
+    // so loga o erro, sem agendar backup nenhum, pra nao persistir um
+    // estado incompleto/desatualizado). O retorno continua sendo a mesma
+    // promise da escrita local, entao o Baileys continua esperando
+    // exatamente o que ja esperava antes. Ver criarGravadorDeChavesComPersistencia
+    // em lib/estabilidade.js para a logica isolada e testada.
+    state.keys.set = criarGravadorDeChavesComPersistencia({
+        setKeysOriginal,
+        agendadorPersistencia,
+        rastreador: rastreadorEscritasLocais,
+        aoFalhar: (e) => {
+            console.error('[Auth] Escrita local de chaves Signal falhou - NAO vou agendar backup pra nao persistir um estado incompleto/desatualizado:', e.message);
+        },
+    });
     const version = await resolverVersaoProtocolo();
     if (!temosLockDeSessao || encerrandoProcesso) throw new Error('Sessao sem lock exclusivo');
 
@@ -539,6 +695,7 @@ const sock = makeWASocket({
 sockRef = sock;
 
 sock.ev.on('creds.update', async () => {
+    if (sockRef !== sock || encerrandoProcesso || !temosLockDeSessao) return;
     try {
           await salvarCredenciaisSerializado(saveCreds);
     } catch (e) {
@@ -547,6 +704,7 @@ sock.ev.on('creds.update', async () => {
 });
 
 sock.ev.on('connection.update', async (update) => {
+    if (sockRef !== sock || encerrandoProcesso || !temosLockDeSessao) return;
     const { connection, lastDisconnect, qr } = update;
 
              if (qr) {
@@ -623,6 +781,7 @@ sock.ev.on('connection.update', async (update) => {
 });
 
 sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (sockRef !== sock || encerrandoProcesso || !temosLockDeSessao) return;
     if (type !== 'notify') {
           // Baileys as vezes entrega mensagens realmente novas com type !== 'notify'
           // (por exemplo 'append') logo apos uma reconexao/resync de sessao - se a
@@ -965,7 +1124,37 @@ app.post('/notify-generic', async (req, res) => {
 
 app.listen(PORT, () => console.log(`Servidor na porta ${PORT}`));
 
-startSock().catch((e) => {
-    console.error('[WhatsApp] Erro fatal ao iniciar:', e);
-    process.exit(1);
-});
+// claude-estabilidade-whatsapp: antes, um erro inesperado QUALQUER durante a
+// primeira inicializacao (nao um dos erros ja tratados com retry/backoff la
+// dentro, mas algo que escapasse ate aqui) derrubava o processo inteiro com
+// process.exit(1) - a causa mais provavel do "Exited with status 1" relatado
+// pelo Render durante a inicializacao do WhatsApp. Isso fazia o Render
+// reiniciar o container do zero (mais lento e mais disruptivo do que uma
+// nova tentativa dentro do mesmo processo, ja que precisa readquirir o lock,
+// rebaixar a versao do protocolo etc.) em vez de simplesmente tentar de novo
+// com backoff, como qualquer outra desconexao normal ja fazia. Agora, um erro
+// inesperado na inicializacao tenta de novo (com o mesmo backoff exponencial
+// das reconexoes) em vez de encerrar o processo - a UNICA excecao e se o
+// processo ja estiver em encerramento controlado (SIGTERM), caso em que nao
+// faz sentido tentar iniciar de novo.
+async function iniciarComRecuperacao() {
+    try {
+        await startSock();
+    } catch (e) {
+        console.error('[WhatsApp] Erro ao iniciar:', e.message);
+        const { deveTentarNovamente } = decidirAposErroDeInicializacao({ encerrandoProcesso });
+        if (!deveTentarNovamente) {
+            console.log('[WhatsApp] Erro durante encerramento controlado - nao tentando iniciar de novo.');
+            return;
+        }
+        tentativasReconexaoSeguidas += 1;
+        const delay = calcularDelayReconexao();
+        console.log(`[WhatsApp] Erro inesperado ao iniciar - tentando de novo em ${Math.round(delay / 1000)}s em vez de encerrar o processo.`);
+        setTimeout(() => {
+            if (encerrandoProcesso) return;
+            iniciarComRecuperacao();
+        }, delay);
+    }
+}
+
+iniciarComRecuperacao();
