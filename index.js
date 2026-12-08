@@ -428,7 +428,7 @@ async function avisarSeHouveAutoRecuperacao(sock) {
           const texto =
                 data.tipo === 'auto_recovery_sessao_corrompida'
                       ? `O robo detectou uma falha de sessao do WhatsApp e se recuperou sozinho (sem precisar escanear QR de novo). Se alguma aprovacao de preco enviada por volta de ${horario} nao foi processada, manda de novo.`
-                      : `Houve um pico de falhas de descriptografia neste chat por volta de ${horario} (provavelmente trafego pesado logo apos uma reconexao). Se voce mandou alguma aprovacao de preco ("A76-XXXX: valor") perto desse horario e nao recebeu resposta, ou se alguma notificacao minha apareceu travada em "Aguardando mensagem", pode ser por causa disso - a sessao deve ter normalizado sozinha, tenta de novo que deve funcionar.`;
+                      : `Houve um pico de falhas de descriptografia neste chat por volta de ${horario} (provavelmente trafego pesado logo apos uma reconexao). Se voce mandou alguma aprovacao de preco ("A76-XXXX: valor") perto desse horario e nao recebeu resposta, ou se alguma notificacao minha apareceu travada em "Aguardando mensagem", pode ser por causa disso - a normalizacao ainda nao foi confirmada; confira o painel antes de reenviar qualquer aprovacao.`;
           await sock.sendMessage(selfTargetJid, { text: texto });
           await supabase.from('bot_eventos').update({ notificado: true }).eq('id', data.id);
     } catch (e) {
@@ -782,29 +782,24 @@ sock.ev.on('connection.update', async (update) => {
 
 sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (sockRef !== sock || encerrandoProcesso || !temosLockDeSessao) return;
-    if (type !== 'notify') {
-          // Baileys as vezes entrega mensagens realmente novas com type !== 'notify'
-          // (por exemplo 'append') logo apos uma reconexao/resync de sessao - se a
-          // gente simplesmente ignorar tudo que nao for 'notify', mensagens novas de
-          // grupo e respostas de aprovacao do proprio numero podem ser descartadas em
-          // silencio exatamente nas janelas de instabilidade (exatamente o padrao do
-          // "furo" relatado). Para nao reprocessar um dump inteiro de historico antigo
-          // num resync, so aceitamos esse tipo alternativo quando a mensagem em si e
-          // recente (ultimos 2 minutos) - mensagens de verdade novas, mensagens de
-          // historico antigo continuam sendo ignoradas.
-          const DOIS_MINUTOS_S = 2 * 60;
-          const agora = Math.floor(Date.now() / 1000);
-          const temMensagemRecente = messages.some((m) => {
-                const ts = Number(m.messageTimestamp) || 0;
-                return ts > 0 && agora - ts <= DOIS_MINUTOS_S;
-          });
-          if (!temMensagemRecente) {
-                console.log(`[Mensagem] Upsert type="${type}" ignorado (${messages.length} msg(ns), nenhuma recente - provavelmente resync de historico antigo).`);
-                return;
-          }
-          console.log(`[Mensagem] Recebido upsert com type="${type}" contendo mensagem(ns) recente(s) - processando mesmo assim (nao descartando como historico antigo).`);
-    }
+    // Recuperacao limitada a grupos autorizados; comandos antigos nunca sao repetidos.
+    const agora = Math.floor(Date.now() / 1000);
     for (const msg of messages) {
+          const jid = msg.key?.remoteJid || '';
+          const ts = Number(msg.messageTimestamp) || 0;
+          const idade = agora - ts;
+          const grupoAutorizado = TARGET_GROUP_IDS.includes(jid) && !msg.key?.fromMe;
+          if (!msg.key?.id || !msg.message || ts <= 0 || idade < -60) continue;
+          if (grupoAutorizado) {
+                if (idade > 6 * 60 * 60) continue;
+          } else if (type !== 'notify' || idade > 120) continue;
+          if (sockRef !== sock || encerrandoProcesso || !temosLockDeSessao) break;
+          if (grupoAutorizado && (type !== 'notify' || idade > 120)) {
+                const { data, error } = await supabase.from('repasse_grupo_mensagens')
+                    .select('mensagem_id').eq('mensagem_id', msg.key.id).limit(1);
+                if (error) { console.error('[Recovery] Falha ao verificar duplicidade:', error.message); continue; }
+                if (data?.length) continue;
+          }
           try {
                   await handleIncomingMessage(sock, msg);
           } catch (e) {
