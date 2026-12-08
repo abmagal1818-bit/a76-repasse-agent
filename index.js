@@ -858,8 +858,18 @@ function parseExclusao(texto) {
 }
 
 async function handleExclusao(sock, parsed) {
+    // Resolve exatamente um registro antes de excluir; nunca delete por codigo em massa.
+    const { data: candidatos, error: buscaErro } = await supabaseSite.from('veiculos')
+        .select('id').eq('codigo', parsed.codigo).limit(2);
+    if (buscaErro || !Array.isArray(candidatos) || candidatos.length !== 1) {
+        const resposta = buscaErro ? 'Falha ao consultar ' + parsed.codigo + '.'
+            : candidatos?.length > 1 ? 'Codigo ambiguo: exclusao bloqueada.'
+            : 'Nenhum veiculo encontrado para ' + parsed.codigo + '.';
+        await enviarComConfirmacao(sock, selfTargetJid, { text: resposta }, 'Exclusao-Bloqueada');
+        return;
+    }
     const { data, error } = await supabaseSite.from('veiculos')
-        .delete().eq('codigo', parsed.codigo).eq('status', 'preparacao')
+        .delete().eq('id', candidatos[0].id).eq('codigo', parsed.codigo).eq('status', 'preparacao')
         .eq('publicado', false).select('codigo');
     if (error) {
         console.error('[Exclusao] Falha:', error.message);
