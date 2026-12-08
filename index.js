@@ -22,6 +22,7 @@ const {
     criarRastreadorDeEscritasPendentes,
     tempoRestanteAte,
     criarGravadorDeChavesComPersistencia,
+    ehErroConhecidoDeRetryBaileys,
 } = require('./lib/estabilidade');
 
 const PORT = process.env.PORT || 10000;
@@ -258,6 +259,15 @@ const agendadorPersistencia = criarAgendadorDebounced({
 // de forma explicita e testavel, que TODAS as escritas locais em andamento
 // terminem antes de forcar o flush do backup. Ver lib/estabilidade.js.
 const rastreadorEscritasLocais = criarRastreadorDeEscritasPendentes();
+
+process.on('unhandledRejection', (erro) => {
+    if (ehErroConhecidoDeRetryBaileys(erro)) {
+        console.error('[WhatsApp] Retry interno rejeitado (400); mensagem pode nao ter sido recuperada. Monitorar recorrencia.');
+        return;
+    }
+    console.error('[Processo] Rejeicao nao tratada desconhecida; encerrando.', erro?.message);
+    process.exit(1);
+});
 
 process.on('SIGTERM', async () => {
     encerrandoProcesso = true;
