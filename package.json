@@ -1,18 +1,21 @@
 {
-    "name": "a76-repasse-agent",
-    "version": "1.0.0",
-    "private": true,
-    "type": "commonjs",
-    "scripts": {
-          "start": "node index.js",
-          "test": "node --test"
-    },
-    "dependencies": {
-          "@supabase/supabase-js": "^2.45.4",
-          "@whiskeysockets/baileys": "^6.7.24",
-          "express": "^4.19.2",
-          "qrcode": "^1.5.4",
-          "pino": "^9.4.0",
-          "dotenv": "^16.4.5"
-    }
+  "name": "a76-repasse-agent",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "start": "node index.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.45.4",
+    "@whiskeysockets/baileys": "6.7.24",
+    "express": "^4.19.2",
+    "qrcode": "^1.5.4",
+    "pino": "^9.4.0",
+    "dotenv": "^16.4.5"
+  },
+  "engines": {
+    "node": "22.x"
+  }
 }
