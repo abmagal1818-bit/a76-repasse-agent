@@ -288,3 +288,24 @@ test('duas escritas simultaneas: agenda somente apos a ultima', async () => {
     resolvers[1](); await b;
     assert.equal(backups, 1);
 });
+
+
+test('retry Baileys: exige assinatura e tres frames especificos', () => {
+    const { ehErroConhecidoDeRetryBaileys: reconhece } = require('../lib/estabilidade');
+    const frames = [
+        '    at async assertSessions (file:///app/node_modules/@whiskeysockets/baileys/lib/Socket/messages-send.js:176:28)',
+        '    at async sendPeerDataOperationMessage (file:///app/node_modules/@whiskeysockets/baileys/lib/Socket/messages-send.js:211:23)',
+        '    at async sendRetryRequest (file:///app/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js:100:27)'
+    ];
+    const erro = {isBoom:true,message:'bad-request',data:400,stack:['Error: bad-request',...frames].join('\n')};
+    assert.equal(reconhece(erro), true);
+    for (const key of ['isBoom','message','data','stack']) {
+        assert.equal(reconhece({...erro,[key]:undefined}), false);
+    }
+    for (let i=0;i<frames.length;i++) {
+        assert.equal(reconhece({...erro,stack:['Error: bad-request',...frames.filter((_,j)=>j!==i)].join('\n')}), false);
+    }
+    assert.equal(reconhece({...erro,data:401}),false);
+    assert.equal(reconhece({...erro,stack:erro.stack.replaceAll('@whiskeysockets/baileys','outra-lib')}),false);
+    assert.equal(reconhece(null),false);
+});
