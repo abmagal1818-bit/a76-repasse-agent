@@ -848,6 +848,7 @@ async function refreshGroupList(sock) {
           const groups = await sock.groupFetchAllParticipating();
           knownGroups = Object.values(groups).map((g) => ({ id: g.id, nome: g.subject }));
           console.log(`[Grupos] ${knownGroups.length} grupo(s) encontrado(s); autorizados configurados=${TARGET_GROUP_IDS.length}, encontrados=${knownGroups.filter(g => TARGET_GROUP_IDS.includes(g.id)).length}`);
+          console.log('[Grupos autorizados] ' + JSON.stringify(knownGroups.filter(g => TARGET_GROUP_IDS.includes(g.id)).map(g => g.nome)));
           return true;
     } catch (e) {
           console.error('[Grupos] Erro ao listar:', e.message);
