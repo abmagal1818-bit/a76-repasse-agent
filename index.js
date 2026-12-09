@@ -967,7 +967,7 @@ let fotoUrl = null;
             }
         } catch (e) {
             console.error('[Foto] Erro ao processar midia:', e.message);
-            return; // Nao sobrescrever uma foto existente com null em caso de falha.
+            // Preservar texto e nao sobrescrever foto existente em caso de falha.
         }
     }
 
@@ -981,7 +981,7 @@ const { error } = await supabase.from('repasse_grupo_mensagens').upsert(
         mensagem_id: messageId,
         texto,
         tem_foto: hasImage,
-        foto_url: fotoUrl,
+        ...(fotoUrl ? { foto_url: fotoUrl } : {}),
   },
   { onConflict: 'mensagem_id' }
     );
