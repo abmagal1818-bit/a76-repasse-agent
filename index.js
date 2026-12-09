@@ -700,6 +700,9 @@ const sock = makeWASocket({
     logger: pino({ level: BAILEYS_LOG_LEVEL }),
     printQRInTerminal: false,
     browser: Browsers.ubuntu('Chrome'),
+    connectTimeoutMs: 60000,
+    defaultQueryTimeoutMs: 45000,
+    keepAliveIntervalMs: 25000,
 });
 
 sockRef = sock;
@@ -726,7 +729,7 @@ sock.ev.on('connection.update', async (update) => {
 
              if (connection === 'open') {
                    latestQr = null;
-                   connectionStatus = 'conectado';
+                   connectionStatus = 'validando_conexao';
                    lastConnectAt = Date.now();
                    decryptFailTimestamps = [];
                    autoRecuperacaoEmAndamento = false;
@@ -739,7 +742,16 @@ sock.ev.on('connection.update', async (update) => {
                    } catch (e) {
                          console.error('[Auth] Falha ao confirmar persistencia da sessao no Supabase apos conectar (sessao local em disco continua valida):', e.message);
                    }
-                   await refreshGroupList(sock);
+                   if (!(await refreshGroupList(sock))) {
+                         if (sockRef === sock && connectionStatus === 'validando_conexao' && !encerrandoProcesso) {
+                               console.error('[WhatsApp] Validacao inicial falhou; encerrando socket sem logout.');
+                               sock.end(new Error('Falha na validacao inicial'));
+                         }
+                         return;
+                   }
+                   if (sockRef !== sock || connectionStatus !== 'validando_conexao' || encerrandoProcesso) return;
+                   connectionStatus = 'conectado';
+                   console.log('[WhatsApp] Comunicacao validada.');
                    await avisarSeHouveAutoRecuperacao(sock);
              }
 
@@ -800,15 +812,15 @@ sock.ev.on('messages.upsert', async ({ messages, type }) => {
           // silencio exatamente nas janelas de instabilidade (exatamente o padrao do
           // "furo" relatado). Para nao reprocessar um dump inteiro de historico antigo
           // num resync, so aceitamos esse tipo alternativo quando a mensagem em si e
-          // recente (ultimos 2 minutos) - mensagens de verdade novas, mensagens de
+          // recente (ultimos 10 minutos) - mensagens de verdade novas, mensagens de
           // historico antigo continuam sendo ignoradas.
-          const DOIS_MINUTOS_S = 2 * 60;
+          const JANELA_RECUPERACAO_S = 10 * 60;
           const agora = Math.floor(Date.now() / 1000);
-          const temMensagemRecente = messages.some((m) => {
+          messages = messages.filter((m) => {
                 const ts = Number(m.messageTimestamp) || 0;
-                return ts > 0 && agora - ts <= DOIS_MINUTOS_S;
+                return ts > 0 && agora - ts <= JANELA_RECUPERACAO_S;
           });
-          if (!temMensagemRecente) {
+          if (!messages.length) {
                 console.log(`[Mensagem] Upsert type="${type}" ignorado (${messages.length} msg(ns), nenhuma recente - provavelmente resync de historico antigo).`);
                 return;
           }
@@ -834,9 +846,10 @@ async function refreshGroupList(sock) {
           const groups = await sock.groupFetchAllParticipating();
           knownGroups = Object.values(groups).map((g) => ({ id: g.id, nome: g.subject }));
           console.log(`[Grupos] ${knownGroups.length} grupo(s) encontrado(s):`);
-          knownGroups.forEach((g) => console.log(`  - ${g.nome}  (${g.id})`));
+          return true;
     } catch (e) {
           console.error('[Grupos] Erro ao listar:', e.message);
+          return false;
     }
 }
 
