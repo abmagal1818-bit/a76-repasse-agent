@@ -946,21 +946,29 @@ const grupoInfo = knownGroups.find((g) => g.id === remoteJid);
 
 let fotoUrl = null;
     if (hasImage) {
-          try {
-                  const buffer = await downloadMediaMessage(msg, 'buffer', {});
-                  const filename = `${remoteJid.replace('@g.us', '')}_${messageId}.jpg`;
-                  const { error: upErr } = await supabase.storage
-                  .from('repasse-raw')
-                  .upload(filename, buffer, { contentType: 'image/jpeg', upsert: true });
-                  if (!upErr) {
-                            const { data } = supabase.storage.from('repasse-raw').getPublicUrl(filename);
-                            fotoUrl = data.publicUrl;
-                  } else {
-                            console.error('[Foto] Erro no upload:', upErr.message);
-                  }
-          } catch (e) {
-                  console.error('[Foto] Erro ao baixar midia:', e.message);
-          }
+        try {
+            const { data: existing, error: lookupError } = await supabase
+                .from('repasse_grupo_mensagens').select('foto_url')
+                .eq('mensagem_id', messageId).maybeSingle();
+            if (lookupError) throw lookupError;
+            if (existing?.foto_url) {
+                fotoUrl = existing.foto_url;
+            } else {
+                const original = await downloadMediaMessage(msg, 'buffer', {});
+                const buffer = await require('sharp')(original)
+                    .rotate().resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true })
+                    .jpeg({ quality: 85, mozjpeg: true }).toBuffer();
+                const filename = `${remoteJid.replace('@g.us', '')}_${messageId}.jpg`;
+                const { error: upErr } = await supabase.storage
+                    .from('repasse-raw').upload(filename, buffer, { contentType: 'image/jpeg', upsert: true });
+                if (upErr) throw upErr;
+                fotoUrl = supabase.storage.from('repasse-raw').getPublicUrl(filename).data.publicUrl;
+                console.log('[Foto] Bytes original=' + original.length + ' otimizada=' + buffer.length);
+            }
+        } catch (e) {
+            console.error('[Foto] Erro ao processar midia:', e.message);
+            return; // Nao sobrescrever uma foto existente com null em caso de falha.
+        }
     }
 
 console.log(`[Grupo: ${grupoNome}] ${remetente}: ${texto || '(sem texto)'}${hasImage ? ' [+ foto]' : ''}`);
