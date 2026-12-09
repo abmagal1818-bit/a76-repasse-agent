@@ -703,6 +703,7 @@ const sock = makeWASocket({
     connectTimeoutMs: 60000,
     defaultQueryTimeoutMs: 45000,
     keepAliveIntervalMs: 25000,
+    fireInitQueries: false,
 });
 
 sockRef = sock;
@@ -804,6 +805,7 @@ sock.ev.on('connection.update', async (update) => {
 
 sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (sockRef !== sock || encerrandoProcesso || !temosLockDeSessao) return;
+    console.log(`[Entrada WA] upsert tipo=${type} total=${messages.length} grupos=${messages.filter(m => m.key?.remoteJid?.endsWith('@g.us')).length} autorizados=${messages.filter(m => TARGET_GROUP_IDS.includes(m.key?.remoteJid)).length}`);
     if (type !== 'notify') {
           // Baileys as vezes entrega mensagens realmente novas com type !== 'notify'
           // (por exemplo 'append') logo apos uma reconexao/resync de sessao - se a
@@ -845,7 +847,7 @@ async function refreshGroupList(sock) {
     try {
           const groups = await sock.groupFetchAllParticipating();
           knownGroups = Object.values(groups).map((g) => ({ id: g.id, nome: g.subject }));
-          console.log(`[Grupos] ${knownGroups.length} grupo(s) encontrado(s):`);
+          console.log(`[Grupos] ${knownGroups.length} grupo(s) encontrado(s); autorizados configurados=${TARGET_GROUP_IDS.length}, encontrados=${knownGroups.filter(g => TARGET_GROUP_IDS.includes(g.id)).length}`);
           return true;
     } catch (e) {
           console.error('[Grupos] Erro ao listar:', e.message);
@@ -991,6 +993,7 @@ const { error } = await supabase.from('repasse_grupo_mensagens').upsert(
   { onConflict: 'mensagem_id' }
     );
     if (error) console.error('[DB] Erro ao salvar mensagem:', error.message);
+    else console.log('[DB] Mensagem de grupo autorizado persistida com sucesso.');
 }
 
 app.get('/', (req, res) => {
