@@ -349,7 +349,7 @@ function calcularDelayReconexao() {
 }
 
 const PADROES_SESSAO_CORROMPIDA = [
-    'Failed to decrypt message',
+    'failed to decrypt message',
     'MessageCounterError',
     'No matching sessions found',
     'No session found to decrypt message',
@@ -357,7 +357,7 @@ const PADROES_SESSAO_CORROMPIDA = [
   ];
 
 function pareceErroDeSessaoCorrompida(texto) {
-    return PADROES_SESSAO_CORROMPIDA.some((p) => texto.includes(p));
+    return PADROES_SESSAO_CORROMPIDA.some((p) => texto.toLowerCase().includes(p.toLowerCase()));
 }
 
 function registrarFalhaDecrypt() {
@@ -369,7 +369,7 @@ function registrarFalhaDecrypt() {
     decryptFailTimestamps = decryptFailTimestamps.filter((t) => agora - t < DECRYPT_FAIL_WINDOW_MS);
     if (decryptFailTimestamps.length >= DECRYPT_FAIL_THRESHOLD && !autoRecuperacaoEmAndamento) {
           autoRecuperacaoEmAndamento = true;
-          originalConsoleError(`[AutoRecovery] ${decryptFailTimestamps.length} falhas de descriptografia em menos de ${DECRYPT_FAIL_WINDOW_MS / 1000}s (fora da carencia pos-conexao) - sessao provavelmente corrompida. Limpando e reiniciando.`);
+          originalConsoleError(`[AutoRecovery] ${decryptFailTimestamps.length} falhas de descriptografia em menos de ${DECRYPT_FAIL_WINDOW_MS / 1000}s (fora da carencia pos-conexao) - instabilidade criptografica detectada; preservando credenciais.`);
           recuperarSessaoCorrompida().catch((e) => originalConsoleError('[AutoRecovery] Erro ao recuperar:', e.message));
     }
 }
@@ -697,7 +697,13 @@ const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
 const sock = makeWASocket({
     version,
     auth: state,
-    logger: pino({ level: BAILEYS_LOG_LEVEL }),
+    logger: pino({ level: BAILEYS_LOG_LEVEL, hooks: { logMethod(args, method) {
+        try {
+            const texto = args.map(a => typeof a === 'string' ? a : JSON.stringify(a)).join(' ');
+            if (pareceErroDeSessaoCorrompida(texto)) registrarFalhaDecrypt();
+        } catch (_) {}
+        return method.apply(this, args);
+    } } }),
     printQRInTerminal: false,
     browser: Browsers.ubuntu('Chrome'),
     connectTimeoutMs: 60000,
@@ -816,11 +822,11 @@ sock.ev.on('messages.upsert', async ({ messages, type }) => {
           // num resync, so aceitamos esse tipo alternativo quando a mensagem em si e
           // recente (ultimos 10 minutos) - mensagens de verdade novas, mensagens de
           // historico antigo continuam sendo ignoradas.
-          const JANELA_RECUPERACAO_S = 10 * 60;
+          const JANELA_RECUPERACAO_S = 60 * 60;
           const agora = Math.floor(Date.now() / 1000);
           messages = messages.filter((m) => {
                 const ts = Number(m.messageTimestamp) || 0;
-                return ts > 0 && agora - ts <= JANELA_RECUPERACAO_S;
+                return ts > 0 && agora >= ts && agora - ts <= (TARGET_GROUP_IDS.includes(m.key?.remoteJid) ? JANELA_RECUPERACAO_S : 10 * 60);
           });
           if (!messages.length) {
                 console.log(`[Mensagem] Upsert type="${type}" ignorado (${messages.length} msg(ns), nenhuma recente - provavelmente resync de historico antigo).`);
@@ -953,6 +959,7 @@ if (TARGET_GROUP_IDS.length === 0) {
     return;
 }
 if (!TARGET_GROUP_IDS.includes(remoteJid)) return;
+    if (!msg.message || !msg.key.id) return;
 
 const grupoInfo = knownGroups.find((g) => g.id === remoteJid);
     const grupoNome = grupoInfo?.nome || remoteJid;
@@ -992,7 +999,7 @@ const { error } = await supabase.from('repasse_grupo_mensagens').upsert(
         tem_foto: hasImage,
         foto_url: fotoUrl,
   },
-  { onConflict: 'mensagem_id' }
+  { onConflict: 'mensagem_id', ignoreDuplicates: true }
     );
     if (error) console.error('[DB] Erro ao salvar mensagem:', error.message);
     else console.log('[DB] Mensagem de grupo autorizado persistida com sucesso.');
