@@ -119,8 +119,8 @@ let reconnectTimer = null;
 // estava esperando, assumir em segundos em vez de ter que esperar o lease expirar.
 const INSTANCE_ID = `${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
 const LOCK_ID = 'a76-repasse';
-const LOCK_LEASE_MS = 20000;
-const LOCK_HEARTBEAT_MS = 8000;
+const LOCK_LEASE_MS = 60000;
+const LOCK_HEARTBEAT_MS = 10000;
 const LOCK_ESPERA_MAXIMA_MS = 90000;
 let lockHeartbeatTimer = null;
 let temosLockDeSessao = false;
@@ -132,11 +132,13 @@ let encerrandoProcesso = false;
 // saiba quanto tempo ainda resta pra esperar gravacoes pendentes sem
 // ultrapassar a validade do lease.
 let leaseDeadlineLocal = 0;
+let lockAcquiredAt = 0;
 
 async function tentarAdquirirLockDeSessao() {
+    const inicio = Date.now();
     const { data, error } = await supabase
     .from('whatsapp_session_lock')
-    .update({ instance_id: INSTANCE_ID, lease_expires_at: new Date(Date.now() + LOCK_LEASE_MS).toISOString() })
+    .update({ instance_id: INSTANCE_ID, lease_expires_at: new Date(inicio + LOCK_LEASE_MS).toISOString() })
     .eq('id', LOCK_ID)
     .lt('lease_expires_at', new Date().toISOString())
     .select();
@@ -144,22 +146,26 @@ async function tentarAdquirirLockDeSessao() {
           console.error('[Lock] Erro ao tentar adquirir lock exclusivo de sessao:', error.message);
           return false;
     }
-    return !!(data && data.length > 0);
+    if (data?.length && Date.now() < inicio + LOCK_LEASE_MS - 3000) {
+        lockAcquiredAt = inicio;
+        return true;
+    }
+    return false;
 }
 
 function iniciarHeartbeatDoLock() {
     if (lockHeartbeatTimer) clearInterval(lockHeartbeatTimer);
     let renovando = false;
-    let ultimaRenovacao = Date.now();
-    leaseDeadlineLocal = Date.now() + LOCK_LEASE_MS - 3000;
-    const parar = () => {
+    let ultimaRenovacao = lockAcquiredAt;
+    leaseDeadlineLocal = lockAcquiredAt + LOCK_LEASE_MS - 3000;
+    const parar = (motivo) => {
         temosLockDeSessao = false;
         encerrandoProcesso = true;
-        console.error('[Lock] Exclusividade perdida; encerrando processo sem logout.');
+        console.error('[Lock] Exclusividade perdida; encerrando processo sem logout. Motivo:', motivo);
         process.exit(1);
     };
     lockHeartbeatTimer = setInterval(async () => {
-        if (Date.now() >= leaseDeadlineLocal) return parar();
+        if (Date.now() >= leaseDeadlineLocal) return parar('prazo local expirado');
         if (renovando || encerrandoProcesso || Date.now() - ultimaRenovacao < LOCK_HEARTBEAT_MS) return;
         renovando = true;
         try {
@@ -168,11 +174,14 @@ function iniciarHeartbeatDoLock() {
                 .update({ lease_expires_at: new Date(inicio + LOCK_LEASE_MS).toISOString() })
                 .eq('id', LOCK_ID).eq('instance_id', INSTANCE_ID)
                 .gt('lease_expires_at', new Date(inicio).toISOString()).select('id');
-            if (error || !data?.length || Date.now() >= leaseDeadlineLocal) return parar();
+            if (Date.now() >= leaseDeadlineLocal) return parar('prazo local expirado durante renovacao');
+            if (error) { console.error('[Lock] Falha temporaria de renovacao:', error.message); return; }
+            if (!data?.length) return parar('registro nao pertence a instancia ou lease expirado');
             leaseDeadlineLocal = inicio + LOCK_LEASE_MS - 3000;
             ultimaRenovacao = inicio;
         } catch (e) {
-            parar();
+            console.error('[Lock] Excecao na renovacao:', e.message);
+            if (Date.now() >= leaseDeadlineLocal) parar('prazo local expirado apos excecao');
         } finally { renovando = false; }
     }, 1000);
 }
