@@ -360,6 +360,8 @@ function pareceErroDeSessaoCorrompida(texto) {
     return PADROES_SESSAO_CORROMPIDA.some((p) => texto.toLowerCase().includes(p.toLowerCase()));
 }
 
+const ultimaEntradaPorGrupo = new Map();
+let ultimaReconexaoControlada = 0;
 function registrarFalhaDecrypt() {
     if (!lastConnectAt || Date.now() - lastConnectAt < CONNECT_GRACE_MS) {
           return;
@@ -376,12 +378,12 @@ function registrarFalhaDecrypt() {
 
 async function recuperarSessaoCorrompida() {
     const quantidade = decryptFailTimestamps.length;
-    originalConsoleError(`[AutoRecovery] ${quantidade} falhas de decrypt detectadas em menos de ${DECRYPT_FAIL_WINDOW_MS / 1000}s. NAO vou apagar credenciais nem reiniciar o processo automaticamente. Registrando apenas para visibilidade.`);
+    originalConsoleError(`[AutoRecovery] ${quantidade} falhas de decrypt detectadas em menos de ${DECRYPT_FAIL_WINDOW_MS / 1000}s. Credenciais preservadas; avaliando reconexao controlada.`);
     ultimoPicoDecryptEm = Date.now();
     try {
           await supabase.from('bot_eventos').insert({
                   tipo: 'pico_falhas_decrypt_sem_acao_automatica',
-                  detalhe: `${quantidade} falhas de decrypt detectadas em ${DECRYPT_FAIL_WINDOW_MS / 1000}s - nenhuma acao automatica tomada (credenciais preservadas).`,
+                  detalhe: `${quantidade} falhas de decrypt detectadas em ${DECRYPT_FAIL_WINDOW_MS / 1000}s - avaliacao de reconexao controlada (credenciais preservadas).`,
           });
     } catch (e) {
           originalConsoleError('[AutoRecovery] Erro ao registrar evento:', e.message);
@@ -395,6 +397,20 @@ async function recuperarSessaoCorrompida() {
     // proximo connection==='open' caso ainda esteja marcado como nao-notificado.
     if (sockRef) {
           avisarSeHouveAutoRecuperacao(sockRef).catch(() => {});
+    }
+    // Uma tentativa limitada, sem logout, somente se nenhum grupo entregou mensagem recente.
+    const agora = Date.now();
+    const ultimaEntrada = Math.max(lastConnectAt || 0, ...ultimaEntradaPorGrupo.values());
+    if (connectionStatus === 'conectado' && temosLockDeSessao && !encerrandoProcesso && sockRef && agora - ultimaEntrada > 10 * 60000 && agora - ultimaReconexaoControlada > 30 * 60000) {
+        ultimaReconexaoControlada = agora;
+        const socket = sockRef;
+        try {
+            await uploadAuthStateToSupabaseSerializado();
+            if (sockRef === socket && connectionStatus === 'conectado' && temosLockDeSessao && !encerrandoProcesso && Math.max(lastConnectAt || 0, ...ultimaEntradaPorGrupo.values()) <= ultimaEntrada) {
+                console.log('[AutoRecovery] Reconexao controlada sem logout apos falhas e ausencia de leitura recente.');
+                socket.end(new Error('Recuperacao controlada de leitura'));
+            }
+        } catch (e) { console.error('[AutoRecovery] Reconexao cancelada: falha na persistencia', e.message); }
     }
 }
 
@@ -836,6 +852,11 @@ sock.ev.on('messages.upsert', async ({ messages, type }) => {
           console.log(`[Mensagem] Recebido upsert com type="${type}" contendo mensagem(ns) recente(s) - processando mesmo assim (nao descartando como historico antigo).`);
     }
     for (const msg of messages) {
+          const grupo = msg.key?.remoteJid;
+          if (TARGET_GROUP_IDS.includes(grupo) && msg.message && !msg.key?.fromMe) {
+              ultimaEntradaPorGrupo.set(grupo, Date.now());
+              console.log('[Leitura grupo] ' + JSON.stringify({grupo, recebidoEm: new Date().toISOString()}));
+          }
           try {
                   await handleIncomingMessage(sock, msg);
           } catch (e) {
