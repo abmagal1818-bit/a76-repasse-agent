@@ -23,6 +23,7 @@ const {
     tempoRestanteAte,
     criarGravadorDeChavesComPersistencia,
     ehErroConhecidoDeRetryBaileys,
+    criarVigiaDaFilaInterna,
 } = require('./lib/estabilidade');
 
 const PORT = process.env.PORT || 10000;
@@ -370,6 +371,47 @@ function pareceErroDeSessaoCorrompida(texto) {
 }
 
 const ultimaEntradaPorGrupo = new Map();
+
+// claude-fila-interna (2026-12-10): causa raiz do "conectado mas sem ler grupos".
+// O Baileys processa toda mensagem recebida numa fila unica (processingMutex) e so
+// solta o evento messages.upsert quando a tarefa da vez termina. Em 10/12, a partir
+// das 11h03, uma tarefa dessa fila nunca terminou: o socket seguia "conectado", os
+// envios funcionavam, mas nenhuma mensagem chegava (zero upsert por horas, mesmo
+// depois de reiniciar). Sem confirmacao (receipt) das mensagens, o WhatsApp ainda
+// derrubava a conexao periodicamente com "Stream Errored (ack)".
+// O vigia abaixo manda uma sonda vazia pela mesma fila a cada 15s. Se ela nao sair
+// em 2 min, a fila travou: registra o evento e reabre a conexao PRESERVANDO a
+// sessao (sock.end sem logout - nada de QR novo). Se o buffer de eventos ficar
+// ligado por mais de 90s seguidos, ele e liberado.
+const VIGIA_INTERVALO_MS = 15000;
+const VIGIA_LIMITE_FILA_MS = 2 * 60 * 1000;
+const VIGIA_LIMITE_BUFFER_MS = 90 * 1000;
+const vigiaFilaInterna = criarVigiaDaFilaInterna({
+    limiteFilaMs: VIGIA_LIMITE_FILA_MS,
+    limiteBufferMs: VIGIA_LIMITE_BUFFER_MS,
+    aoBufferPreso: ({ sock, presoMs }) => {
+          console.error(`[Vigia] Buffer de eventos do Baileys ligado ha ${Math.round(presoMs / 1000)}s - liberando para as mensagens chegarem ao robo.`);
+          try { sock.ev.flush(); } catch (e) { console.error('[Vigia] Falha ao liberar buffer:', e.message); }
+    },
+    aoTravar: ({ sock, pendenteMs }) => {
+          const ultimas = Object.fromEntries([...ultimaEntradaPorGrupo].map(([g, t]) => [g, new Date(t).toISOString()]));
+          console.error(`[Vigia] Fila interna do Baileys travada ha ${Math.round(pendenteMs / 1000)}s (nenhuma mensagem recebida pode ser entregue). Reabrindo a conexao sem logout, preservando a sessao. Ultima leitura por grupo: ${JSON.stringify(ultimas)}`);
+          supabase.from('bot_eventos').insert({
+                tipo: 'fila_interna_baileys_travada',
+                detalhe: `Fila interna travada ha ${Math.round(pendenteMs / 1000)}s; conexao reaberta sem logout (sessao preservada).`,
+          }).then(({ error }) => { if (error) console.error('[Vigia] Erro ao registrar evento:', error.message); }, (e) => console.error('[Vigia] Erro ao registrar evento:', e.message));
+          if (sockRef === sock && !encerrandoProcesso) {
+                try { sock.end(new Error('Fila interna do Baileys travada')); } catch (e) { console.error('[Vigia] Falha ao encerrar socket travado:', e.message); }
+          }
+    },
+});
+setInterval(() => {
+    try {
+          vigiaFilaInterna.verificar(sockRef, connectionStatus === 'conectado' && !encerrandoProcesso && temosLockDeSessao);
+    } catch (e) {
+          console.error('[Vigia] Erro na verificacao:', e.message);
+    }
+}, VIGIA_INTERVALO_MS).unref();
 function registrarFalhaDecrypt() {
     if (!lastConnectAt || Date.now() - lastConnectAt < CONNECT_GRACE_MS) {
           return;
@@ -722,6 +764,15 @@ const sock = makeWASocket({
     defaultQueryTimeoutMs: 45000,
     keepAliveIntervalMs: 25000,
     fireInitQueries: false,
+    // claude-fila-interna (2026-12-10): o robo so le mensagens novas dos grupos e
+    // nunca usa o historico. Com o padrao do Baileys (sincronizar todo historico),
+    // cada conexao baixava o historico e rodava a sincronizacao de estado DENTRO
+    // da fila unica de mensagens - ponto em que a fila travou em 10/12. Desligar
+    // isso tira esse trabalho da fila e ainda economiza banda no Render.
+    shouldSyncHistoryMessage: () => false,
+    // Os downloads internos do Baileys (historico, midia, patches) nao tinham
+    // timeout nenhum; um download parado segurava a fila para sempre.
+    options: { timeout: 30000 },
 });
 
 sockRef = sock;
@@ -988,7 +1039,7 @@ const grupoInfo = knownGroups.find((g) => g.id === remoteJid);
 let fotoUrl = null;
     if (hasImage) {
           try {
-                  const buffer = await downloadMediaMessage(msg, 'buffer', {});
+                  const buffer = await downloadMediaMessage(msg, 'buffer', { timeout: 30000 });
                   const filename = `${remoteJid.replace('@g.us', '')}_${messageId}.jpg`;
                   const { error: upErr } = await supabase.storage
                   .from('repasse-raw')
