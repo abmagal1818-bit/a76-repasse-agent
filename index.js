@@ -370,7 +370,6 @@ function pareceErroDeSessaoCorrompida(texto) {
 }
 
 const ultimaEntradaPorGrupo = new Map();
-let ultimaReconexaoControlada = 0;
 function registrarFalhaDecrypt() {
     if (!lastConnectAt || Date.now() - lastConnectAt < CONNECT_GRACE_MS) {
           return;
@@ -387,12 +386,12 @@ function registrarFalhaDecrypt() {
 
 async function recuperarSessaoCorrompida() {
     const quantidade = decryptFailTimestamps.length;
-    originalConsoleError(`[AutoRecovery] ${quantidade} falhas de decrypt detectadas em menos de ${DECRYPT_FAIL_WINDOW_MS / 1000}s. Credenciais preservadas; avaliando reconexao controlada.`);
+    originalConsoleError(`[AutoRecovery] ${quantidade} falhas de decrypt detectadas em menos de ${DECRYPT_FAIL_WINDOW_MS / 1000}s. Credenciais preservadas; somente diagnóstico.`);
     ultimoPicoDecryptEm = Date.now();
     try {
           await supabase.from('bot_eventos').insert({
                   tipo: 'pico_falhas_decrypt_sem_acao_automatica',
-                  detalhe: `${quantidade} falhas de decrypt detectadas em ${DECRYPT_FAIL_WINDOW_MS / 1000}s - avaliacao de reconexao controlada (credenciais preservadas).`,
+                  detalhe: `${quantidade} falhas de decrypt detectadas em ${DECRYPT_FAIL_WINDOW_MS / 1000}s - nenhuma reconexao automatica (credenciais preservadas).`,
           });
     } catch (e) {
           originalConsoleError('[AutoRecovery] Erro ao registrar evento:', e.message);
@@ -407,20 +406,7 @@ async function recuperarSessaoCorrompida() {
     if (sockRef) {
           avisarSeHouveAutoRecuperacao(sockRef).catch(() => {});
     }
-    // Uma tentativa limitada, sem logout, somente se nenhum grupo entregou mensagem recente.
-    const agora = Date.now();
-    const ultimaEntrada = Math.max(lastConnectAt || 0, ...ultimaEntradaPorGrupo.values());
-    if (connectionStatus === 'conectado' && temosLockDeSessao && !encerrandoProcesso && sockRef && agora - ultimaEntrada > 10 * 60000 && agora - ultimaReconexaoControlada > 30 * 60000) {
-        ultimaReconexaoControlada = agora;
-        const socket = sockRef;
-        try {
-            await uploadAuthStateToSupabaseSerializado();
-            if (sockRef === socket && connectionStatus === 'conectado' && temosLockDeSessao && !encerrandoProcesso && Math.max(lastConnectAt || 0, ...ultimaEntradaPorGrupo.values()) <= ultimaEntrada) {
-                console.log('[AutoRecovery] Reconexao controlada sem logout apos falhas e ausencia de leitura recente.');
-                socket.end(new Error('Recuperacao controlada de leitura'));
-            }
-        } catch (e) { console.error('[AutoRecovery] Reconexao cancelada: falha na persistencia', e.message); }
-    }
+
 }
 
 const originalConsoleLog = console.log;
