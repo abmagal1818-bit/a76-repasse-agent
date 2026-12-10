@@ -25,6 +25,7 @@ const {
     ehErroConhecidoDeRetryBaileys,
     criarVigiaDaFilaInterna,
     criarCacheDeRetry,
+    criarPedidorDeLotesOffline,
 } = require('./lib/estabilidade');
 
 const PORT = process.env.PORT || 10000;
@@ -784,6 +785,25 @@ const sock = makeWASocket({
 });
 
 sockRef = sock;
+
+// claude-lotes-offline (2026-12-10): ver criarPedidorDeLotesOffline em lib/estabilidade.js.
+// Sem isto, a entrega das mensagens acumuladas parava no primeiro lote e o servidor
+// segurava todas as mensagens novas dos grupos com o robo aparecendo "conectado".
+const pedidorDeLotesOffline = criarPedidorDeLotesOffline({
+    enviarPedido: (no) => sock.sendNode(no),
+    aoPedir: (n) => console.log(`[Offline] Pedindo o lote ${n} de mensagens acumuladas ao WhatsApp.`),
+    aoFalhar: (e) => console.warn('[Offline] Falha ao pedir o proximo lote (vou tentar de novo):', e.message),
+});
+sock.ws.on('CB:ib,,offline_preview', () => pedidorDeLotesOffline.aoPreview());
+sock.ws.on('frame', (quadro) => {
+    try { pedidorDeLotesOffline.aoQuadro(quadro); } catch (_) {}
+});
+sock.ws.on('CB:ib,,offline', (no) => {
+    pedidorDeLotesOffline.aoFim();
+    const total = no?.content?.[0]?.attrs?.count;
+    console.log(`[Offline] Entrega das mensagens acumuladas concluida (${total ?? '?'} itens) - leitura ao vivo liberada.`);
+});
+sock.ws.on('close', () => pedidorDeLotesOffline.parar());
 
 sock.ev.on('creds.update', async () => {
     if (sockRef !== sock || encerrandoProcesso || !temosLockDeSessao) return;
