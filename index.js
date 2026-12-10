@@ -27,6 +27,7 @@ const {
     criarCacheDeRetry,
     criarPedidorDeLotesOffline,
 } = require('./lib/estabilidade');
+const { criarSincronizadorDeSessao, ARQUIVO_CREDS } = require('./lib/persistencia-sessao');
 
 const PORT = process.env.PORT || 10000;
 const AUTH_DIR = path.join(__dirname, 'auth_info_pair_20261210');
@@ -530,12 +531,92 @@ async function enviarComConfirmacao(sock, jid, conteudo, origemLog) {
     }
 }
 
+// Persistencia incremental da sessao (2026-12-10) - ver lib/persistencia-sessao.js.
+// Cada arquivo do diretorio de auth vira uma linha em whatsapp_auth_arquivos e
+// cada backup so sobe o que mudou. Se a tabela ainda nao existir no Supabase,
+// o robo continua no modo antigo (linha unica em whatsapp_auth_state).
+const TABELA_ARQUIVOS_SESSAO = 'whatsapp_auth_arquivos';
+let usarTabelaIncremental = false;
+const sincronizadorSessao = criarSincronizadorDeSessao({
+    tamanhoLote: 100,
+    armazenamento: {
+        async gravar(lote) {
+            const agora = new Date().toISOString();
+            const { error } = await supabase
+                .from(TABELA_ARQUIVOS_SESSAO)
+                .upsert(
+                    lote.map((l) => ({ state_id: AUTH_STATE_ID, arquivo: l.arquivo, conteudo: l.conteudo, hash: l.hash, atualizado_em: agora })),
+                    { onConflict: 'state_id,arquivo' },
+                );
+            if (error) throw new Error(error.message);
+        },
+        async apagar(nomes) {
+            const { error } = await supabase
+                .from(TABELA_ARQUIVOS_SESSAO)
+                .delete()
+                .eq('state_id', AUTH_STATE_ID)
+                .in('arquivo', nomes);
+            if (error) throw new Error(error.message);
+        },
+    },
+});
+
+function ehTabelaInexistente(error) {
+    const msg = String(error?.message || '');
+    return error?.code === '42P01' || error?.code === 'PGRST205' || /could not find the table|does not exist/i.test(msg);
+}
+
+// Le todas as linhas da sessao na tabela incremental. Paginado porque o
+// PostgREST devolve no maximo 1000 linhas por consulta.
+async function lerArquivosIncrementais() {
+    const linhas = [];
+    const PAGINA = 500;
+    for (let inicio = 0; ; inicio += PAGINA) {
+        const { data, error } = await supabase
+            .from(TABELA_ARQUIVOS_SESSAO)
+            .select('arquivo, conteudo, hash')
+            .eq('state_id', AUTH_STATE_ID)
+            .order('arquivo')
+            .range(inicio, inicio + PAGINA - 1);
+        if (error) return { error };
+        linhas.push(...(data || []));
+        if (!data || data.length < PAGINA) return { linhas };
+    }
+}
+
 async function downloadAuthStateFromSupabase(tentativa = 1, maxTentativas = 5) {
-    const { data, error } = await supabase
-    .from('whatsapp_auth_state')
-    .select('files')
-    .eq('id', AUTH_STATE_ID)
-    .maybeSingle();
+    const incremental = await lerArquivosIncrementais();
+    let error = null;
+    let data = null;
+    if (incremental.error && !ehTabelaInexistente(incremental.error)) {
+        error = incremental.error;
+    } else {
+        usarTabelaIncremental = !incremental.error;
+        if (incremental.error) {
+            console.log('[Auth] Tabela whatsapp_auth_arquivos nao existe ainda - usando o backup em linha unica (modo antigo).');
+        } else if (incremental.linhas.some((l) => l.arquivo === ARQUIVO_CREDS)) {
+            // creds.json e sempre o ultimo arquivo gravado (ver lib/persistencia-sessao.js):
+            // se ele esta na tabela, a primeira copia completa terminou.
+            fs.mkdirSync(AUTH_DIR, { recursive: true });
+            const base = new Map();
+            for (const linha of incremental.linhas) {
+                fs.writeFileSync(path.join(AUTH_DIR, linha.arquivo), Buffer.from(linha.conteudo, 'base64'));
+                base.set(linha.arquivo, linha.hash);
+            }
+            sincronizadorSessao.definirBase(base);
+            console.log(`[Auth] Restaurada sessao salva por arquivo (${incremental.linhas.length} arquivos).`);
+            return { ok: true, restaurou: true };
+        } else {
+            console.log('[Auth] Tabela por arquivo vazia ou com copia incompleta - restaurando da linha unica; o primeiro backup vai copiar tudo para a tabela nova.');
+        }
+        const resultado = await supabase
+            .from('whatsapp_auth_state')
+            .select('files')
+            .eq('id', AUTH_STATE_ID)
+            .maybeSingle();
+        data = resultado.data;
+        error = resultado.error;
+    }
 
 if (error) {
     if (tentativa < maxTentativas) {
@@ -600,16 +681,30 @@ async function uploadAuthStateToSupabase(tentativa = 1) {
           }
           if (!fs.existsSync(AUTH_DIR)) return;
           const filenames = fs.readdirSync(AUTH_DIR);
-          const files = {};
+          const arquivos = {};
           for (const filename of filenames) {
                   const full = path.join(AUTH_DIR, filename);
                   if (fs.statSync(full).isFile()) {
-                            files[filename] = fs.readFileSync(full).toString('base64');
+                            arquivos[filename] = fs.readFileSync(full);
                   }
           }
-          const { error } = await supabase
-          .from('whatsapp_auth_state')
-          .upsert({ id: AUTH_STATE_ID, files, atualizado_em: new Date().toISOString() });
+          let error = null;
+          if (usarTabelaIncremental) {
+                  try {
+                            const r = await sincronizadorSessao.sincronizar(arquivos);
+                            if (r.gravados >= 20 || r.apagados >= 20) {
+                                      console.log(`[Auth] Backup por arquivo: ${r.gravados} gravado(s), ${r.apagados} apagado(s).`);
+                            }
+                  } catch (e) {
+                            error = { message: e.message };
+                  }
+          } else {
+                  const files = {};
+                  for (const [nome, conteudo] of Object.entries(arquivos)) files[nome] = conteudo.toString('base64');
+                  ({ error } = await supabase
+                  .from('whatsapp_auth_state')
+                  .upsert({ id: AUTH_STATE_ID, files, atualizado_em: new Date().toISOString() }));
+          }
           if (error) {
                   if (tentativa < 3) {
                             console.error(`[Auth] Erro ao salvar estado (tentativa ${tentativa}), tentando novamente em 2s:`, error.message);
