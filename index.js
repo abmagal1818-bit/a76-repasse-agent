@@ -26,8 +26,8 @@ const {
 } = require('./lib/estabilidade');
 
 const PORT = process.env.PORT || 10000;
-const AUTH_DIR = path.join(__dirname, 'auth_info');
-const AUTH_STATE_ID = 'a76-repasse';
+const AUTH_DIR = path.join(__dirname, 'auth_info_pair_20261210');
+const AUTH_STATE_ID = 'a76-repasse-pair-20261210';
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY;
@@ -652,7 +652,8 @@ async function startSock() {
           await adquirirLockDeSessaoComEspera();
     }
     if (!authRestauradoNesteProcesso) {
-let estadoAuth = await downloadAuthStateFromSupabase();
+// Controlled re-pair: separate auth namespace preserves the previous backup.
+    let estadoAuth = await downloadAuthStateFromSupabase();
     let esperaRetentativaMs = 5000;
     while (!estadoAuth.ok) {
           connectionStatus = 'verificando_sessao';
