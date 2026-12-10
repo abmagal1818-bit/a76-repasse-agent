@@ -24,6 +24,7 @@ const {
     criarGravadorDeChavesComPersistencia,
     ehErroConhecidoDeRetryBaileys,
     criarVigiaDaFilaInterna,
+    criarCacheDeRetry,
 } = require('./lib/estabilidade');
 
 const PORT = process.env.PORT || 10000;
@@ -41,7 +42,10 @@ const AUGUSTO_PHONE = (process.env.AUGUSTO_PHONE || '').replace(/[^0-9]/g, '');
 const AUGUSTO_PHONE_JID = AUGUSTO_PHONE ? `${AUGUSTO_PHONE}@s.whatsapp.net` : null;
 const NOTIFY_SECRET = process.env.NOTIFY_SECRET || '';
 
-const BAILEYS_LOG_LEVEL = process.env.BAILEYS_LOG_LEVEL || 'warn';
+// claude-retry-recibo (2026-12-10): padrao temporario 'info' para confirmar nos logs
+// que o servidor conclui a entrega offline ("handled N offline") e que os recibos
+// de retry saem ("sent retry receipt"). Voltar para 'warn' depois de confirmado.
+const BAILEYS_LOG_LEVEL = process.env.BAILEYS_LOG_LEVEL || 'info';
 if (BAILEYS_LOG_LEVEL !== 'warn') {
     console.warn(`[Diagnostico] BAILEYS_LOG_LEVEL=${BAILEYS_LOG_LEVEL} - logs bem mais verbosos que o normal. Volte pra 'warn' depois de diagnosticar.`);
 }
@@ -371,6 +375,9 @@ function pareceErroDeSessaoCorrompida(texto) {
 }
 
 const ultimaEntradaPorGrupo = new Map();
+// claude-retry-recibo (2026-12-10): ver criarCacheDeRetry em lib/estabilidade.js.
+// Fica fora do startSock para sobreviver as reconexoes.
+const cacheDeRetryDeMensagens = criarCacheDeRetry();
 
 // claude-fila-interna (2026-12-10): causa raiz do "conectado mas sem ler grupos".
 // O Baileys processa toda mensagem recebida numa fila unica (processingMutex) e so
@@ -770,6 +777,7 @@ const sock = makeWASocket({
     // da fila unica de mensagens - ponto em que a fila travou em 10/12. Desligar
     // isso tira esse trabalho da fila e ainda economiza banda no Render.
     shouldSyncHistoryMessage: () => false,
+    msgRetryCounterCache: cacheDeRetryDeMensagens,
     // Os downloads internos do Baileys (historico, midia, patches) nao tinham
     // timeout nenhum; um download parado segurava a fila para sempre.
     options: { timeout: 30000 },
