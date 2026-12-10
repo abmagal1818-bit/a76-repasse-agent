@@ -119,8 +119,8 @@ let reconnectTimer = null;
 // estava esperando, assumir em segundos em vez de ter que esperar o lease expirar.
 const INSTANCE_ID = `${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
 const LOCK_ID = 'a76-repasse';
-const LOCK_LEASE_MS = 20000;
-const LOCK_HEARTBEAT_MS = 8000;
+const LOCK_LEASE_MS = 60000;
+const LOCK_HEARTBEAT_MS = 10000;
 const LOCK_ESPERA_MAXIMA_MS = 90000;
 let lockHeartbeatTimer = null;
 let temosLockDeSessao = false;
@@ -132,11 +132,13 @@ let encerrandoProcesso = false;
 // saiba quanto tempo ainda resta pra esperar gravacoes pendentes sem
 // ultrapassar a validade do lease.
 let leaseDeadlineLocal = 0;
+let lockAcquiredAt = 0;
 
 async function tentarAdquirirLockDeSessao() {
+    const inicio = Date.now();
     const { data, error } = await supabase
     .from('whatsapp_session_lock')
-    .update({ instance_id: INSTANCE_ID, lease_expires_at: new Date(Date.now() + LOCK_LEASE_MS).toISOString() })
+    .update({ instance_id: INSTANCE_ID, lease_expires_at: new Date(inicio + LOCK_LEASE_MS).toISOString() })
     .eq('id', LOCK_ID)
     .lt('lease_expires_at', new Date().toISOString())
     .select();
@@ -144,22 +146,26 @@ async function tentarAdquirirLockDeSessao() {
           console.error('[Lock] Erro ao tentar adquirir lock exclusivo de sessao:', error.message);
           return false;
     }
-    return !!(data && data.length > 0);
+    if (data?.length && Date.now() < inicio + LOCK_LEASE_MS - 3000) {
+        lockAcquiredAt = inicio;
+        return true;
+    }
+    return false;
 }
 
 function iniciarHeartbeatDoLock() {
     if (lockHeartbeatTimer) clearInterval(lockHeartbeatTimer);
     let renovando = false;
-    let ultimaRenovacao = Date.now();
-    leaseDeadlineLocal = Date.now() + LOCK_LEASE_MS - 3000;
-    const parar = () => {
+    let ultimaRenovacao = lockAcquiredAt;
+    leaseDeadlineLocal = lockAcquiredAt + LOCK_LEASE_MS - 3000;
+    const parar = (motivo) => {
         temosLockDeSessao = false;
         encerrandoProcesso = true;
-        console.error('[Lock] Exclusividade perdida; encerrando processo sem logout.');
+        console.error('[Lock] Exclusividade perdida; encerrando processo sem logout. Motivo:', motivo);
         process.exit(1);
     };
     lockHeartbeatTimer = setInterval(async () => {
-        if (Date.now() >= leaseDeadlineLocal) return parar();
+        if (Date.now() >= leaseDeadlineLocal) return parar('prazo local expirado');
         if (renovando || encerrandoProcesso || Date.now() - ultimaRenovacao < LOCK_HEARTBEAT_MS) return;
         renovando = true;
         try {
@@ -168,11 +174,14 @@ function iniciarHeartbeatDoLock() {
                 .update({ lease_expires_at: new Date(inicio + LOCK_LEASE_MS).toISOString() })
                 .eq('id', LOCK_ID).eq('instance_id', INSTANCE_ID)
                 .gt('lease_expires_at', new Date(inicio).toISOString()).select('id');
-            if (error || !data?.length || Date.now() >= leaseDeadlineLocal) return parar();
+            if (Date.now() >= leaseDeadlineLocal) return parar('prazo local expirado durante renovacao');
+            if (error) { console.error('[Lock] Falha temporaria de renovacao:', error.message); return; }
+            if (!data?.length) return parar('registro nao pertence a instancia ou lease expirado');
             leaseDeadlineLocal = inicio + LOCK_LEASE_MS - 3000;
             ultimaRenovacao = inicio;
         } catch (e) {
-            parar();
+            console.error('[Lock] Excecao na renovacao:', e.message);
+            if (Date.now() >= leaseDeadlineLocal) parar('prazo local expirado apos excecao');
         } finally { renovando = false; }
     }, 1000);
 }
@@ -360,6 +369,7 @@ function pareceErroDeSessaoCorrompida(texto) {
     return PADROES_SESSAO_CORROMPIDA.some((p) => texto.toLowerCase().includes(p.toLowerCase()));
 }
 
+const ultimaEntradaPorGrupo = new Map();
 function registrarFalhaDecrypt() {
     if (!lastConnectAt || Date.now() - lastConnectAt < CONNECT_GRACE_MS) {
           return;
@@ -376,12 +386,12 @@ function registrarFalhaDecrypt() {
 
 async function recuperarSessaoCorrompida() {
     const quantidade = decryptFailTimestamps.length;
-    originalConsoleError(`[AutoRecovery] ${quantidade} falhas de decrypt detectadas em menos de ${DECRYPT_FAIL_WINDOW_MS / 1000}s. NAO vou apagar credenciais nem reiniciar o processo automaticamente. Registrando apenas para visibilidade.`);
+    originalConsoleError(`[AutoRecovery] ${quantidade} falhas de decrypt detectadas em menos de ${DECRYPT_FAIL_WINDOW_MS / 1000}s. Credenciais preservadas; somente diagnóstico.`);
     ultimoPicoDecryptEm = Date.now();
     try {
           await supabase.from('bot_eventos').insert({
                   tipo: 'pico_falhas_decrypt_sem_acao_automatica',
-                  detalhe: `${quantidade} falhas de decrypt detectadas em ${DECRYPT_FAIL_WINDOW_MS / 1000}s - nenhuma acao automatica tomada (credenciais preservadas).`,
+                  detalhe: `${quantidade} falhas de decrypt detectadas em ${DECRYPT_FAIL_WINDOW_MS / 1000}s - nenhuma reconexao automatica (credenciais preservadas).`,
           });
     } catch (e) {
           originalConsoleError('[AutoRecovery] Erro ao registrar evento:', e.message);
@@ -396,6 +406,7 @@ async function recuperarSessaoCorrompida() {
     if (sockRef) {
           avisarSeHouveAutoRecuperacao(sockRef).catch(() => {});
     }
+
 }
 
 const originalConsoleLog = console.log;
@@ -836,6 +847,11 @@ sock.ev.on('messages.upsert', async ({ messages, type }) => {
           console.log(`[Mensagem] Recebido upsert com type="${type}" contendo mensagem(ns) recente(s) - processando mesmo assim (nao descartando como historico antigo).`);
     }
     for (const msg of messages) {
+          const grupo = msg.key?.remoteJid;
+          if (TARGET_GROUP_IDS.includes(grupo) && msg.message && !msg.key?.fromMe) {
+              ultimaEntradaPorGrupo.set(grupo, Date.now());
+              console.log('[Leitura grupo] ' + JSON.stringify({grupo, recebidoEm: new Date().toISOString()}));
+          }
           try {
                   await handleIncomingMessage(sock, msg);
           } catch (e) {
