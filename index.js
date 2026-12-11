@@ -26,6 +26,10 @@ const {
     criarVigiaDaFilaInterna,
     criarCacheDeRetry,
     criarPedidorDeLotesOffline,
+    criarContadorDeFalhasDecrypt,
+    criarVigiaDeSilencioDosGrupos,
+    montarAvisoDeFalhas,
+    podeEnviarAvisoAgora,
 } = require('./lib/estabilidade');
 const { criarSincronizadorDeSessao, ARQUIVO_CREDS } = require('./lib/persistencia-sessao');
 
@@ -89,9 +93,15 @@ let sockRef = null;
 const CONNECT_GRACE_MS = 3 * 60 * 1000;
 const DECRYPT_FAIL_WINDOW_MS = 2 * 60 * 1000;
 const DECRYPT_FAIL_THRESHOLD = 15;
-let decryptFailTimestamps = [];
-let autoRecuperacaoEmAndamento = false;
-let lastConnectAt = 0;
+// claude-aviso-legivel (2026-12-11): conta falhas so com a conexao aberta (ver
+// criarContadorDeFalhasDecrypt em lib/estabilidade.js).
+const contadorDecrypt = criarContadorDeFalhasDecrypt({
+    carenciaMs: CONNECT_GRACE_MS,
+    janelaMs: DECRYPT_FAIL_WINDOW_MS,
+    limite: DECRYPT_FAIL_THRESHOLD,
+});
+// Horario em que a conexao atual foi validada (0 = sem conexao validada).
+let conexaoValidadaEm = 0;
 
 // Adicionado 2026-12-07 (URGENTE - diagnostico de notificacoes travadas em "Aguardando
 // mensagem"): registra o horario da ULTIMA vez que um pico de falhas de decrypt foi
@@ -421,22 +431,54 @@ setInterval(() => {
           console.error('[Vigia] Erro na verificacao:', e.message);
     }
 }, VIGIA_INTERVALO_MS).unref();
-function registrarFalhaDecrypt() {
-    if (!lastConnectAt || Date.now() - lastConnectAt < CONNECT_GRACE_MS) {
-          return;
+
+// claude-aviso-legivel (2026-12-11): vigia de silencio dos grupos (ver
+// criarVigiaDeSilencioDosGrupos em lib/estabilidade.js). Em horario de movimento,
+// 45 min sem nenhuma mensagem dos grupos -> reconecta sem logout (sessao
+// preservada, nada de QR). Depois de 2 reconexoes sem resultado, avisa o Augusto.
+const SILENCIO_LIMITE_MS = 45 * 60 * 1000;
+const SILENCIO_MAX_RECONEXOES = 2;
+const vigiaSilencio = criarVigiaDeSilencioDosGrupos({
+    limiteSilencioMs: SILENCIO_LIMITE_MS,
+    maxReconexoes: SILENCIO_MAX_RECONEXOES,
+});
+setInterval(() => {
+    try {
+          const conectado = connectionStatus === 'conectado' && !encerrandoProcesso && temosLockDeSessao;
+          const decisao = vigiaSilencio.verificar(conectado);
+          if (!decisao) return;
+          const desde = new Date(decisao.silencioDesde).toISOString();
+          if (decisao.acao === 'reconectar') {
+                console.error(`[Vigia silencio] Nenhuma mensagem dos grupos desde ${desde} em horario de movimento. Reconectando sem logout (tentativa ${decisao.tentativa} de ${SILENCIO_MAX_RECONEXOES}), sessao preservada.`);
+                supabase.from('bot_eventos').insert({
+                      tipo: 'grupos_silencio_reconexao',
+                      detalhe: JSON.stringify({ silencioDesde: decisao.silencioDesde, tentativa: decisao.tentativa }),
+                      notificado: true,
+                }).then(({ error }) => { if (error) console.error('[Vigia silencio] Erro ao registrar evento:', error.message); }, () => {});
+                const sock = sockRef;
+                if (sock && !encerrandoProcesso) {
+                      try { sock.end(new Error('Grupos sem mensagens - reconexao preventiva')); } catch (e) { console.error('[Vigia silencio] Falha ao encerrar socket:', e.message); }
+                }
+          } else if (decisao.acao === 'pedir_ajuda') {
+                console.error(`[Vigia silencio] Grupos sem mensagens desde ${desde} mesmo depois de ${decisao.tentativas} reconexoes. Avisando o Augusto.`);
+                supabase.from('bot_eventos').insert({
+                      tipo: 'grupos_sem_mensagens_precisa_ajuda',
+                      detalhe: JSON.stringify({ silencioDesde: decisao.silencioDesde, tentativas: decisao.tentativas }),
+                }).then(({ error }) => { if (error) console.error('[Vigia silencio] Erro ao registrar evento:', error.message); }, () => {});
+          }
+    } catch (e) {
+          console.error('[Vigia silencio] Erro na verificacao:', e.message);
     }
-    const agora = Date.now();
-    decryptFailTimestamps.push(agora);
-    decryptFailTimestamps = decryptFailTimestamps.filter((t) => agora - t < DECRYPT_FAIL_WINDOW_MS);
-    if (decryptFailTimestamps.length >= DECRYPT_FAIL_THRESHOLD && !autoRecuperacaoEmAndamento) {
-          autoRecuperacaoEmAndamento = true;
-          originalConsoleError(`[AutoRecovery] ${decryptFailTimestamps.length} falhas de descriptografia em menos de ${DECRYPT_FAIL_WINDOW_MS / 1000}s (fora da carencia pos-conexao) - instabilidade criptografica detectada; preservando credenciais.`);
-          recuperarSessaoCorrompida().catch((e) => originalConsoleError('[AutoRecovery] Erro ao recuperar:', e.message));
+}, 60 * 1000).unref();
+function registrarFalhaDecrypt() {
+    const quantidade = contadorDecrypt.registrar();
+    if (quantidade > 0) {
+          originalConsoleError(`[AutoRecovery] ${quantidade} falhas de descriptografia em menos de ${DECRYPT_FAIL_WINDOW_MS / 1000}s com a conexao aberta (fora da carencia pos-conexao) - instabilidade criptografica detectada; preservando credenciais.`);
+          recuperarSessaoCorrompida(quantidade).catch((e) => originalConsoleError('[AutoRecovery] Erro ao recuperar:', e.message));
     }
 }
 
-async function recuperarSessaoCorrompida() {
-    const quantidade = decryptFailTimestamps.length;
+async function recuperarSessaoCorrompida(quantidade) {
     originalConsoleError(`[AutoRecovery] ${quantidade} falhas de decrypt detectadas em menos de ${DECRYPT_FAIL_WINDOW_MS / 1000}s. Credenciais preservadas; somente diagnóstico.`);
     ultimoPicoDecryptEm = Date.now();
     try {
@@ -447,17 +489,9 @@ async function recuperarSessaoCorrompida() {
     } catch (e) {
           originalConsoleError('[AutoRecovery] Erro ao registrar evento:', e.message);
     }
-    decryptFailTimestamps = [];
-    autoRecuperacaoEmAndamento = false;
-
-    // Adicionado 2026-12-07 (URGENTE): avisa o Augusto proativamente assim que detectamos o
-    // pico, em vez de so esperar a proxima conexao abrir pra checar o bot_eventos
-    // nao-notificado. Best-effort - fica registrado no bot_eventos e sera reenviado no
-    // proximo connection==='open' caso ainda esteja marcado como nao-notificado.
-    if (sockRef) {
-          avisarSeHouveAutoRecuperacao(sockRef).catch(() => {});
-    }
-
+    // claude-aviso-legivel (2026-12-11): o aviso nao sai mais na hora do pico (a conexao
+    // esta instavel e a mensagem chegava ilegivel). Fica no bot_eventos e o envio de
+    // avisos pendentes manda quando a conexao estiver estavel.
 }
 
 const originalConsoleLog = console.log;
@@ -479,34 +513,68 @@ function interceptar(original) {
 console.log = interceptar(originalConsoleLog);
 console.error = interceptar(originalConsoleError);
 
-// Atualizado 2026-12-07 (URGENTE): antes so verificava o tipo de evento antigo
-// 'auto_recovery_sessao_corrompida', que parou de ser gravado quando a limpeza automatica
-// foi desativada - esse aviso proativo nunca mais disparava, mesmo com novos picos de
-// decrypt continuando a acontecer (agora gravados como
-// 'pico_falhas_decrypt_sem_acao_automatica'). Agora verifica os dois tipos de evento.
-async function avisarSeHouveAutoRecuperacao(sock) {
+// claude-aviso-legivel (2026-12-11): avisos de falha para o Augusto.
+// Antes o aviso saia logo depois do pico ou da reconexao, com a sessao ainda
+// instavel, e chegava ilegivel ("Aguardando mensagem"). Agora: (1) so manda com a
+// conexao validada e estavel ha AVISO_ESTABILIDADE_MS e longe de um pico; (2) usa o
+// mesmo caminho dos avisos de preco (enviarComConfirmacao), que chegam normalmente;
+// (3) junta os eventos pendentes numa mensagem so, em palavras simples, dizendo se
+// precisa ou nao fazer algo. Os eventos ficam no bot_eventos para revisao.
+const TIPOS_DE_EVENTO_AVISADOS = [
+    'fila_interna_baileys_travada',
+    'grupos_sem_mensagens_precisa_ajuda',
+    'pico_falhas_decrypt_sem_acao_automatica',
+    'auto_recovery_sessao_corrompida',
+];
+const AVISO_ESTABILIDADE_MS = 2 * 60 * 1000;
+const AVISO_INTERVALO_MS = 60 * 1000;
+const AVISO_IDADE_MAXIMA_MS = 24 * 60 * 60 * 1000;
+let envioDeAvisosEmAndamento = false;
+
+async function enviarAvisosPendentes(sock) {
+    if (envioDeAvisosEmAndamento || !sock || sockRef !== sock || !selfTargetJid) return;
+    const pode = podeEnviarAvisoAgora({
+          conectado: connectionStatus === 'conectado' && !encerrandoProcesso && temosLockDeSessao,
+          validadoEm: conexaoValidadaEm,
+          ultimoPicoEm: ultimoPicoDecryptEm,
+          agora: Date.now(),
+          estabilidadeMs: AVISO_ESTABILIDADE_MS,
+    });
+    if (!pode) return;
+    envioDeAvisosEmAndamento = true;
     try {
           const { data, error } = await supabase
-          .from('bot_eventos')
-          .select('id, tipo, detalhe, criado_em')
-          .in('tipo', ['auto_recovery_sessao_corrompida', 'pico_falhas_decrypt_sem_acao_automatica'])
-          .eq('notificado', false)
-          .order('criado_em', { ascending: false })
-          .limit(1)
-          .maybeSingle();
-          if (error || !data) return;
-          if (!selfTargetJid) return;
-          const horario = new Date(data.criado_em).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
-          const texto =
-                data.tipo === 'auto_recovery_sessao_corrompida'
-                      ? `O robo detectou uma falha de sessao do WhatsApp e se recuperou sozinho (sem precisar escanear QR de novo). Se alguma aprovacao de preco enviada por volta de ${horario} nao foi processada, manda de novo.`
-                      : `Houve um pico de falhas de descriptografia neste chat por volta de ${horario} (provavelmente trafego pesado logo apos uma reconexao). Se voce mandou alguma aprovacao de preco ("A76-XXXX: valor") perto desse horario e nao recebeu resposta, ou se alguma notificacao minha apareceu travada em "Aguardando mensagem", pode ser por causa disso - a sessao deve ter normalizado sozinha, tenta de novo que deve funcionar.`;
-          await sock.sendMessage(selfTargetJid, { text: texto });
-          await supabase.from('bot_eventos').update({ notificado: true }).eq('id', data.id);
+                .from('bot_eventos')
+                .select('id, tipo, detalhe, criado_em')
+                .in('tipo', TIPOS_DE_EVENTO_AVISADOS)
+                .eq('notificado', false)
+                .gte('criado_em', new Date(Date.now() - AVISO_IDADE_MAXIMA_MS).toISOString())
+                .order('criado_em', { ascending: true })
+                .limit(10);
+          if (error) {
+                console.error('[Aviso de falha] Erro ao ler eventos pendentes:', error.message);
+                return;
+          }
+          if (!data || !data.length) return;
+          const texto = montarAvisoDeFalhas(data);
+          if (!texto) return;
+          if (sockRef !== sock || connectionStatus !== 'conectado') return;
+          await enviarComConfirmacao(sock, selfTargetJid, { text: texto }, `AvisoFalha-${data.length}`);
+          const { error: erroUpdate } = await supabase
+                .from('bot_eventos')
+                .update({ notificado: true })
+                .in('id', data.map((e) => e.id));
+          if (erroUpdate) console.error('[Aviso de falha] Aviso enviado, mas falhou ao marcar como notificado:', erroUpdate.message);
     } catch (e) {
-          originalConsoleError('[AutoRecovery] Erro ao avisar sobre recuperacao anterior:', e.message);
+          originalConsoleError('[Aviso de falha] Erro ao enviar aviso:', e.message);
+    } finally {
+          envioDeAvisosEmAndamento = false;
     }
 }
+
+setInterval(() => {
+    enviarAvisosPendentes(sockRef).catch(() => {});
+}, AVISO_INTERVALO_MS).unref();
 
 // Adicionado 2026-12-07 (URGENTE - item 6 do pedido: "confirmacao efetiva de entrega antes
 // de considerar uma notificacao concluida"). ANTES, todo envio pro self-chat so verificava
@@ -923,9 +991,8 @@ sock.ev.on('connection.update', async (update) => {
              if (connection === 'open') {
                    latestQr = null;
                    connectionStatus = 'validando_conexao';
-                   lastConnectAt = Date.now();
-                   decryptFailTimestamps = [];
-                   autoRecuperacaoEmAndamento = false;
+                   contadorDecrypt.aoConectar();
+                   conexaoValidadaEm = 0;
                    tentativasReconexaoSeguidas = 0;
                    console.log('[WhatsApp] Conectado!');
                    atualizarSelfJidDasCreds(sock);
@@ -944,8 +1011,8 @@ sock.ev.on('connection.update', async (update) => {
                    }
                    if (sockRef !== sock || connectionStatus !== 'validando_conexao' || encerrandoProcesso) return;
                    connectionStatus = 'conectado';
+                   conexaoValidadaEm = Date.now();
                    console.log('[WhatsApp] Comunicacao validada.');
-                   await avisarSeHouveAutoRecuperacao(sock);
              }
 
              if (connection === 'close') {
@@ -954,6 +1021,8 @@ sock.ev.on('connection.update', async (update) => {
                          return;
                    }
                    connectionStatus = 'desconectado';
+                   conexaoValidadaEm = 0;
+                   contadorDecrypt.aoDesconectar();
                    latestQr = null;
                    const statusCode = lastDisconnect?.error?.output?.statusCode;
                    const motivoDetalhado = lastDisconnect?.error?.message || lastDisconnect?.error?.output?.payload?.message || '(sem detalhe)';
@@ -1024,6 +1093,7 @@ sock.ev.on('messages.upsert', async ({ messages, type }) => {
           const grupo = msg.key?.remoteJid;
           if (TARGET_GROUP_IDS.includes(grupo) && msg.message && !msg.key?.fromMe) {
               ultimaEntradaPorGrupo.set(grupo, Date.now());
+              vigiaSilencio.aoReceberMensagemDeGrupo();
               console.log('[Leitura grupo] ' + JSON.stringify({grupo, recebidoEm: new Date().toISOString()}));
           }
           try {
