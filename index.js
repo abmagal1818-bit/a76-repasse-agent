@@ -980,7 +980,25 @@ sock.ev.on('connection.update', async (update) => {
                    const ehConflitoDeOutraInstancia =
                          statusCode === 440 || /conflict/i.test(motivoDetalhado);
 
-                   if (shouldReconnect && ehConflitoDeOutraInstancia) {
+                   // 2026-12-08 (incidente 401 apos pareamento): o 515 "restart required"
+                   // e o passo NORMAL logo depois de escanear o QR - o WhatsApp exige que o
+                   // socket reconecte na hora para concluir o pareamento. Antes, ele caia no
+                   // backoff exponencial (que ja estava em ~4-5 min por causa dos ciclos de QR
+                   // expirado) e o celular desistia, devolvendo 401. Agora reconecta em 1s.
+                   // Da mesma forma, QR expirado sem ninguem escanear (408 "QR refs attempts
+                   // ended") nao e falha de conexao: gera um QR novo em 2s sem aumentar o
+                   // contador, para a pagina /qr nunca ficar minutos sem QR.
+                   const ehReinicioPosPareamento = statusCode === DisconnectReason.restartRequired;
+                   const ehQrExpirado = statusCode === 408 && /QR refs attempts ended/i.test(motivoDetalhado);
+
+                   if (shouldReconnect && ehReinicioPosPareamento) {
+                           console.log('[WhatsApp] Pareamento aceito (515 restart required) - reconectando imediatamente para concluir o login.');
+                           tentativasReconexaoSeguidas = 0;
+                           agendarReconexao(1000);
+                   } else if (shouldReconnect && ehQrExpirado) {
+                           console.log('[WhatsApp] QR expirou sem leitura - gerando um novo em 2s.');
+                           agendarReconexao(2000);
+                   } else if (shouldReconnect && ehConflitoDeOutraInstancia) {
                            const delayConflito = 30000 + Math.round(Math.random() * 15000);
                            console.log(`[WhatsApp] Conflito de sessao (outra instancia conectou - provavelmente deploy em andamento). Esperando ${Math.round(delayConflito / 1000)}s antes de tentar reconectar, em vez de brigar imediatamente pela sessao.`);
                            agendarReconexao(delayConflito);
