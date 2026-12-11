@@ -32,6 +32,7 @@ const {
     podeEnviarAvisoAgora,
 } = require('./lib/estabilidade');
 const { criarSincronizadorDeSessao, ARQUIVO_CREDS } = require('./lib/persistencia-sessao');
+const { criarContadoresDeBanda } = require('./lib/contadores-banda');
 
 const PORT = process.env.PORT || 10000;
 const AUTH_DIR = path.join(__dirname, 'auth_info_pair_20261210');
@@ -348,6 +349,10 @@ process.on('SIGTERM', async () => {
         new Promise((r) => setTimeout(r, tempoRestanteAte({ prazoMs: prazoFinal, agora: Date.now() }))),
     ]);
 
+    // Registra a hora parcial dos contadores de banda antes de sair, para que
+    // um deploy nao apague o que foi contado desde a ultima linha [Banda].
+    try { contadoresBanda.fecharPeriodo(); } catch (_) {}
+
     // Nao liberar o lock antecipadamente: o lease expira sozinho apos o
     // processo sair. Isso evita sobreposicao durante o handover do Render
     // (decisao da fase 2, preservada aqui).
@@ -605,26 +610,40 @@ async function enviarComConfirmacao(sock, jid, conteudo, origemLog) {
 // o robo continua no modo antigo (linha unica em whatsapp_auth_state).
 const TABELA_ARQUIVOS_SESSAO = 'whatsapp_auth_arquivos';
 let usarTabelaIncremental = false;
+
+// Contadores de banda do backup (2026-12-11) - ver lib/contadores-banda.js.
+// Uma linha "[Banda]" por hora no log, so com quantidades e tamanhos.
+const contadoresBanda = criarContadoresDeBanda();
+contadoresBanda.iniciar();
+
+// So a instancia que detem o lock pode gravar; a checagem e repetida a cada
+// lote porque um backup grande pode atravessar a perda do lock.
+function exigirLockParaBackup() {
+    if (!temosLockDeSessao || Date.now() >= leaseDeadlineLocal) throw new Error('Backup sem lock exclusivo valido');
+}
+
 const sincronizadorSessao = criarSincronizadorDeSessao({
     tamanhoLote: 100,
     armazenamento: {
         async gravar(lote) {
+            exigirLockParaBackup();
             const agora = new Date().toISOString();
+            const linhas = lote.map((l) => ({ state_id: AUTH_STATE_ID, arquivo: l.arquivo, conteudo: l.conteudo, hash: l.hash, atualizado_em: agora }));
             const { error } = await supabase
                 .from(TABELA_ARQUIVOS_SESSAO)
-                .upsert(
-                    lote.map((l) => ({ state_id: AUTH_STATE_ID, arquivo: l.arquivo, conteudo: l.conteudo, hash: l.hash, atualizado_em: agora })),
-                    { onConflict: 'state_id,arquivo' },
-                );
+                .upsert(linhas, { onConflict: 'state_id,arquivo' });
             if (error) throw new Error(error.message);
+            return Buffer.byteLength(JSON.stringify(linhas));
         },
         async apagar(nomes) {
+            exigirLockParaBackup();
             const { error } = await supabase
                 .from(TABELA_ARQUIVOS_SESSAO)
                 .delete()
                 .eq('state_id', AUTH_STATE_ID)
                 .in('arquivo', nomes);
             if (error) throw new Error(error.message);
+            return nomes.reduce((t, n) => t + n.length + 3, 0);
         },
     },
 });
@@ -760,6 +779,7 @@ async function uploadAuthStateToSupabase(tentativa = 1) {
           if (usarTabelaIncremental) {
                   try {
                             const r = await sincronizadorSessao.sincronizar(arquivos);
+                            contadoresBanda.backupIncremental(r);
                             if (r.gravados >= 20 || r.apagados >= 20) {
                                       console.log(`[Auth] Backup por arquivo: ${r.gravados} gravado(s), ${r.apagados} apagado(s).`);
                             }
@@ -772,14 +792,17 @@ async function uploadAuthStateToSupabase(tentativa = 1) {
                   ({ error } = await supabase
                   .from('whatsapp_auth_state')
                   .upsert({ id: AUTH_STATE_ID, files, atualizado_em: new Date().toISOString() }));
+                  if (!error) contadoresBanda.backupCompleto(Buffer.byteLength(JSON.stringify(files)));
           }
           if (error) {
                   if (tentativa < 3) {
                             console.error(`[Auth] Erro ao salvar estado (tentativa ${tentativa}), tentando novamente em 2s:`, error.message);
+                            contadoresBanda.retentativa();
                             await new Promise((r) => setTimeout(r, 2000));
                             return uploadAuthStateToSupabase(tentativa + 1);
                   }
                   console.error(`[Auth] Falha ao salvar estado apos ${tentativa} tentativas:`, error.message);
+                  contadoresBanda.falha();
                   ultimaPersistenciaFalhouEm = new Date().toISOString();
                   throw new Error(`Falha ao persistir auth state no Supabase apos ${tentativa} tentativas: ${error.message}`);
           }
@@ -790,10 +813,12 @@ async function uploadAuthStateToSupabase(tentativa = 1) {
           }
           if (tentativa < 3) {
                   console.error(`[Auth] Erro inesperado ao salvar estado (tentativa ${tentativa}), tentando novamente em 2s:`, e.message);
+                  contadoresBanda.retentativa();
                   await new Promise((r) => setTimeout(r, 2000));
                   return uploadAuthStateToSupabase(tentativa + 1);
           }
           console.error(`[Auth] Erro inesperado ao salvar estado apos ${tentativa} tentativas:`, e.message);
+          contadoresBanda.falha();
           ultimaPersistenciaFalhouEm = new Date().toISOString();
           throw e;
     }
@@ -1023,6 +1048,7 @@ sock.ev.on('connection.update', async (update) => {
                    connectionStatus = 'desconectado';
                    conexaoValidadaEm = 0;
                    contadorDecrypt.aoDesconectar();
+                   contadoresBanda.reconexao();
                    latestQr = null;
                    const statusCode = lastDisconnect?.error?.output?.statusCode;
                    const motivoDetalhado = lastDisconnect?.error?.message || lastDisconnect?.error?.output?.payload?.message || '(sem detalhe)';
@@ -1268,6 +1294,11 @@ const { error } = await supabase.from('repasse_grupo_mensagens').upsert(
 
 app.get('/', (req, res) => {
     res.send(`Status: ${connectionStatus}`);
+});
+
+app.get('/banda', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.json(contadoresBanda.resumo());
 });
 
 app.get('/qr-status', (req, res) => {
