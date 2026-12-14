@@ -33,6 +33,7 @@ const {
 } = require('./lib/estabilidade');
 const { criarSincronizadorDeSessao, ARQUIVO_CREDS } = require('./lib/persistencia-sessao');
 const { criarContadoresDeBanda } = require('./lib/contadores-banda');
+const { mapaLidParaNumero, extrairRemetente, lembrarNome, escolherMensagemOrigem, montarFonte, linhasFonte } = require('./lib/fonte-anuncio');
 
 const PORT = process.env.PORT || 10000;
 const AUTH_DIR = path.join(__dirname, 'auth_info_pair_20261210');
@@ -90,6 +91,9 @@ let latestQrAt = 0;
 let connectionStatus = 'iniciando';
 let knownGroups = [];
 let sockRef = null;
+// Fonte dos anuncios: LID -> numero (dos participantes dos grupos) e ultimo nome visto por remetente.
+let lidParaNumero = new Map();
+const nomesPorRemetente = new Map();
 
 const CONNECT_GRACE_MS = 3 * 60 * 1000;
 const DECRYPT_FAIL_WINDOW_MS = 2 * 60 * 1000;
@@ -1140,6 +1144,12 @@ async function refreshGroupList(sock) {
     try {
           const groups = await sock.groupFetchAllParticipating();
           knownGroups = Object.values(groups).map((g) => ({ id: g.id, nome: g.subject }));
+          try {
+                lidParaNumero = mapaLidParaNumero(Object.values(groups).filter((g) => TARGET_GROUP_IDS.includes(g.id)));
+                console.log(`[Fonte] ${lidParaNumero.size} participante(s) dos grupos autorizados com numero conhecido.`);
+          } catch (e) {
+                console.error('[Fonte] Erro ao montar numeros dos participantes:', e.message);
+          }
           console.log('[Auditoria Connect] ' + JSON.stringify(Object.values(groups).filter(g => /CONNECT REPASSES/i.test(g.subject || '')).map(g => ({id:g.id, comunidade:g.isCommunity === true, avisos:g.isCommunityAnnounce === true, parent:g.linkedParent || null, autorizado:TARGET_GROUP_IDS.includes(g.id)}))));
           console.log(`[Grupos] ${knownGroups.length} grupo(s) encontrado(s); autorizados configurados=${TARGET_GROUP_IDS.length}, encontrados=${knownGroups.filter(g => TARGET_GROUP_IDS.includes(g.id)).length}`);
           console.log('[Grupos autorizados] ' + JSON.stringify(knownGroups.filter(g => TARGET_GROUP_IDS.includes(g.id)).map(g => g.nome)));
@@ -1254,6 +1264,8 @@ const grupoInfo = knownGroups.find((g) => g.id === remoteJid);
     const hasImage = !!msg.message?.imageMessage;
     const messageId = msg.key.id;
     const remetente = msg.key.participant || msg.participant || 'desconhecido';
+    const { nome: remetenteNome, numero: remetenteNumero } = extrairRemetente(msg, lidParaNumero);
+    lembrarNome(nomesPorRemetente, remetente, remetenteNome);
 
 let fotoUrl = null;
     if (hasImage) {
@@ -1276,8 +1288,7 @@ let fotoUrl = null;
 
 console.log(`[Grupo: ${grupoNome}] ${remetente}: ${texto || '(sem texto)'}${hasImage ? ' [+ foto]' : ''}`);
 
-const { error } = await supabase.from('repasse_grupo_mensagens').upsert(
-  {
+const linhaMensagem = {
         grupo_id: remoteJid,
         grupo_nome: grupoNome,
         remetente,
@@ -1285,9 +1296,22 @@ const { error } = await supabase.from('repasse_grupo_mensagens').upsert(
         texto,
         tem_foto: hasImage,
         foto_url: fotoUrl,
-  },
+        remetente_nome: remetenteNome,
+        remetente_numero: remetenteNumero,
+};
+let { error } = await supabase.from('repasse_grupo_mensagens').upsert(
+  linhaMensagem,
   { onConflict: 'mensagem_id', ignoreDuplicates: true }
     );
+    if (error && /remetente_(nome|numero)/.test(error.message || '')) {
+        // Colunas novas ainda nao existem no banco: salva como antes.
+        console.warn('[DB] Colunas de fonte ausentes - salvando sem nome/numero do remetente.');
+        const { remetente_nome, remetente_numero, ...semFonte } = linhaMensagem;
+        ({ error } = await supabase.from('repasse_grupo_mensagens').upsert(
+            semFonte,
+            { onConflict: 'mensagem_id', ignoreDuplicates: true }
+        ));
+    }
     if (error) console.error('[DB] Erro ao salvar mensagem:', error.message);
     else console.log('[DB] Mensagem de grupo autorizado persistida com sucesso.');
 }
@@ -1388,6 +1412,35 @@ app.post('/pair-code', async (req, res) => {
     }
 });
 
+// Fonte do anuncio: mensagem de origem do veiculo em repasse_grupo_mensagens.
+// Nunca impede o aviso: qualquer erro cai no que o n8n mandou (nome do grupo).
+async function buscarFonteDoVeiculo({ veiculoId, fonteN8n }) {
+    let origem = null;
+    const idValido = typeof veiculoId === 'string' && /^[0-9a-f-]{36}$/i.test(veiculoId);
+    if (idValido) {
+        const consultar = (colunas) => supabase
+            .from('repasse_grupo_mensagens')
+            .select(colunas)
+            .eq('veiculo_id', veiculoId)
+            .order('id', { ascending: true })
+            .limit(50)
+            .abortSignal(AbortSignal.timeout(5000));
+        try {
+            let { data, error } = await consultar('id, grupo_nome, remetente, remetente_nome, remetente_numero, texto, status');
+            if (error && /remetente_(nome|numero)/.test(error.message || '')) {
+                ({ data, error } = await consultar('id, grupo_nome, remetente, texto, status'));
+            }
+            if (error) console.error('[Fonte] Erro ao buscar mensagem de origem:', error.message);
+            else origem = escolherMensagemOrigem(data);
+        } catch (e) {
+            console.error('[Fonte] Falha ao buscar mensagem de origem:', e.message);
+        }
+    }
+    const resultado = montarFonte({ fonteN8n, origem, nomesPorRemetente, lidParaNumero });
+    console.log(`[Fonte] veiculo=${idValido ? veiculoId : '-'} origem=${origem ? origem.id : '-'} grupo=${resultado.grupo ? 'sim' : 'nao'} nome=${resultado.nome ? 'sim' : 'nao'} numero=${resultado.numero ? 'sim' : 'nao'}`);
+    return resultado;
+}
+
 app.post('/notify-approval', async (req, res) => {
     if (NOTIFY_SECRET && req.header('x-notify-secret') !== NOTIFY_SECRET) {
           return res.status(401).json({ error: 'nao autorizado' });
@@ -1398,10 +1451,11 @@ app.post('/notify-approval', async (req, res) => {
     if (connectionStatus !== 'conectado' || !sockRef) {
           return res.status(503).json({ error: 'whatsapp nao conectado' });
     }
-    const { codigo, marca, modelo, ano, km, cambio, combustivel, fipe, preco_repasse, fotos_count } = req.body || {};
+    const { codigo, marca, modelo, ano, km, cambio, combustivel, fipe, preco_repasse, fotos_count, fonte, veiculo_id } = req.body || {};
     if (!codigo) {
           return res.status(400).json({ error: 'codigo e obrigatorio' });
     }
+    const dadosFonte = await buscarFonteDoVeiculo({ veiculoId: veiculo_id, fonteN8n: fonte });
 
            const linhas = [
                  `Novo repasse pronto pra revisar: ${codigo}`,
@@ -1412,6 +1466,8 @@ app.post('/notify-approval', async (req, res) => {
                  fipe != null ? `FIPE: R$ ${Number(fipe).toLocaleString('pt-BR')}` : 'FIPE: nao encontrada',
                  preco_repasse != null ? `Pedido no grupo: R$ ${Number(preco_repasse).toLocaleString('pt-BR')}` : null,
                  fotos_count != null ? `Fotos: ${fotos_count}` : null,
+                 '',
+                 ...linhasFonte(dadosFonte),
                  '',
                  `Pra aprovar, responda com: ${codigo} VALOR`,
                  `Ex: ${codigo} 139990`,
