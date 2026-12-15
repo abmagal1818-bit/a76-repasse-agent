@@ -34,6 +34,7 @@ const {
 const { criarSincronizadorDeSessao, ARQUIVO_CREDS } = require('./lib/persistencia-sessao');
 const { criarContadoresDeBanda } = require('./lib/contadores-banda');
 const { mapaLidParaNumero, extrairRemetente, lembrarNome, escolherMensagemOrigem, montarFonte, linhasFonte } = require('./lib/fonte-anuncio');
+const { decidirFoto, criarFilaRetentativaFotos } = require('./lib/fotos-repasse');
 
 const PORT = process.env.PORT || 10000;
 const AUTH_DIR = path.join(__dirname, 'auth_info_pair_20261210');
@@ -1231,6 +1232,72 @@ const { data: atualizados, error: updateErr } = await supabaseSite
     return true;
 }
 
+// claude-fotos (2026-12-15): recebimento de fotos dos grupos de repasse.
+const fotosEmAndamento = new Set();
+const loggerMidia = pino({ level: 'warn' });
+
+async function buscarMensagemSalva(messageId) {
+    try {
+        const { data, error } = await supabase
+            .from('repasse_grupo_mensagens')
+            .select('id, tem_foto, foto_url')
+            .eq('mensagem_id', messageId)
+            .limit(1);
+        if (error) {
+            console.warn('[Foto] Nao consegui conferir a mensagem no banco (sigo com o download):', error.message);
+            return null;
+        }
+        return (data && data[0]) || null;
+    } catch (e) {
+        console.warn('[Foto] Erro ao conferir a mensagem no banco (sigo com o download):', e.message);
+        return null;
+    }
+}
+
+async function salvarFotoDaMensagem(msg, remoteJid, messageId) {
+    try {
+        const ctx = { logger: loggerMidia };
+        if (sockRef && typeof sockRef.updateMediaMessage === 'function') {
+            ctx.reuploadRequest = (m) => sockRef.updateMediaMessage(m);
+        }
+        const buffer = await downloadMediaMessage(msg, 'buffer', { timeout: 30000 }, ctx);
+        const filename = `${remoteJid.replace('@g.us', '')}_${messageId}.jpg`;
+        const { error: upErr } = await supabase.storage
+            .from('repasse-raw')
+            .upload(filename, buffer, { contentType: 'image/jpeg', upsert: true });
+        if (upErr) {
+            console.error('[Foto] Erro no upload:', upErr.message);
+            return null;
+        }
+        const { data } = supabase.storage.from('repasse-raw').getPublicUrl(filename);
+        return data.publicUrl;
+    } catch (e) {
+        console.error('[Foto] Erro ao baixar midia:', e.message);
+        return null;
+    }
+}
+
+async function gravarFotoUrl(messageId, fotoUrl) {
+    const { error } = await supabase
+        .from('repasse_grupo_mensagens')
+        .update({ foto_url: fotoUrl })
+        .eq('mensagem_id', messageId)
+        .is('foto_url', null);
+    if (error) {
+        console.error('[Foto] Erro ao gravar o link da foto:', error.message);
+        return false;
+    }
+    return true;
+}
+
+const filaFotos = criarFilaRetentativaFotos({
+    tentar: async ({ msg, remoteJid, messageId }) => {
+        const url = await salvarFotoDaMensagem(msg, remoteJid, messageId);
+        if (!url) return false;
+        return gravarFotoUrl(messageId, url);
+    },
+});
+
 async function handleIncomingMessage(sock, msg) {
     const remoteJid = msg.key.remoteJid || '';
     const isSelfChat = !remoteJid.endsWith('@g.us') && (ehJidDoAugusto(remoteJid) || ehJidDoAugusto(msg.key.remoteJidAlt));
@@ -1269,21 +1336,26 @@ const grupoInfo = knownGroups.find((g) => g.id === remoteJid);
 
 let fotoUrl = null;
     if (hasImage) {
-          try {
-                  const buffer = await downloadMediaMessage(msg, 'buffer', { timeout: 30000 });
-                  const filename = `${remoteJid.replace('@g.us', '')}_${messageId}.jpg`;
-                  const { error: upErr } = await supabase.storage
-                  .from('repasse-raw')
-                  .upload(filename, buffer, { contentType: 'image/jpeg', upsert: true });
-                  if (!upErr) {
-                            const { data } = supabase.storage.from('repasse-raw').getPublicUrl(filename);
-                            fotoUrl = data.publicUrl;
-                  } else {
-                            console.error('[Foto] Erro no upload:', upErr.message);
-                  }
-          } catch (e) {
-                  console.error('[Foto] Erro ao baixar midia:', e.message);
-          }
+        // claude-fotos (2026-12-15): antes de baixar, confere pelo ID da mensagem
+        // se a foto ja foi salva. Foto que falhou antes ganha nova tentativa.
+        const existente = await buscarMensagemSalva(messageId);
+        const decisao = decidirFoto(messageId, existente, fotosEmAndamento);
+        if (decisao.acao === 'pular') {
+            console.log(`[Foto] ${messageId}: download pulado (${decisao.motivo}).`);
+            return;
+        }
+        fotosEmAndamento.add(messageId);
+        try {
+            fotoUrl = await salvarFotoDaMensagem(msg, remoteJid, messageId);
+        } finally {
+            fotosEmAndamento.delete(messageId);
+        }
+        if (!fotoUrl) {
+            filaFotos.adicionar(messageId, { msg, remoteJid, messageId });
+        } else if (decisao.acao === 'retentar') {
+            await gravarFotoUrl(messageId, fotoUrl);
+            console.log(`[Foto] ${messageId}: foto que tinha falhado foi salva agora.`);
+        }
     }
 
 console.log(`[Grupo: ${grupoNome}] ${remetente}: ${texto || '(sem texto)'}${hasImage ? ' [+ foto]' : ''}`);
